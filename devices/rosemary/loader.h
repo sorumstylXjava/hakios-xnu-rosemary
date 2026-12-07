@@ -13,12 +13,18 @@
 #define BOARD_MT6785            1
 
 /*
- * LK's framebuffer: rosemary.dts &chosen, atag,videolfb-fb_base_l = 0x7e605000,
- * atag,videolfb-vramSize = 0x017e8000. The panel is 1080x2400; LK aligns the width to 32
- * pixels, so 1088 pixels a row = 4352 bytes. display_find() still reads LK's OVL0 layer and
- * takes the pitch from there; this is only the fallback when LK's layer says something else.
+ * LK's framebuffer. The running device tree's `chosen/atag,videolfb` struct (what LK's ATAG
+ * carries and what Android's disp driver uses) says 0x7bd20000:
+ *   [DISP][DT][videolfb] fb_base = 0x7bd20000
+ *   disp_hal_allocate_framebuffer: pa_start=0x7bd20000, pa_end=0x7dffffff
+ * The DTBO property `atag,videolfb-fb_base_l` (0x7e605000) is a different, stale value and is
+ * NOT the scanned buffer. Verified on the unit: a full-screen paint at 0x7bd20000 turns the
+ * panel green, while the same paint at 0x7e605000 leaves LK's logo untouched.
+ * The panel is 1080x2400; LK aligns the width to 32 pixels, so 1088 pixels a row = 4352 bytes.
+ * display_find() still reads LK's OVL0 layer and takes the pitch from there; this is only the
+ * fallback when LK's layer says something else.
  */
-#define BOARD_LK_FB_BASE        0x7e605000ULL
+#define BOARD_LK_FB_BASE        0x7bd20000ULL
 #define BOARD_LK_FB_SIZE        0x017e8000ULL
 #define BOARD_LK_FB_PITCH       4352u
 #define BOARD_PANEL_W           1080u

@@ -209,17 +209,19 @@ i2c_xfer(struct mtk_i2c *bus, uint8_t addr, const uint8_t *write, uint32_t wlen,
 	}
 
 	if (dma) {
-		if (wlen != 0) {
-			memcpy((void *)dma_buf, write, wlen);
+		/*
+		 * i2c-mtk.c, WrRd larger than the FIFO: the write (the command) goes through the FIFO
+		 * and the AP-DMA carries the read alone, so DMA_CON is RX. Configuring the DMA for TX
+		 * and waiting for the controller to turn it round never completes (status 0).
+		 */
+		for (uint32_t i = 0; i < wlen; i++) {
+			*(volatile uint8_t *)(bus->regs + I2C_DATA) = write[i];
 		}
-		flush_dcache64(dma_pa, wlen > rlen ? wlen : rlen, TRUE);
+		flush_dcache64(dma_pa, rlen, TRUE);
 		wr(bus->dma, DMA_INT_FLAG, 0);
-		wr(bus->dma, DMA_CON, wlen == 0 ? 1u : 0u);
-		wr(bus->dma, DMA_TX_MEM_ADDR, (uint32_t)dma_pa);
+		wr(bus->dma, DMA_CON, 1u);        /* RX */
 		wr(bus->dma, DMA_RX_MEM_ADDR, (uint32_t)dma_pa);
-		wr(bus->dma, DMA_TX_MEM_ADDR2, (uint32_t)(dma_pa >> 32));
 		wr(bus->dma, DMA_RX_MEM_ADDR2, (uint32_t)(dma_pa >> 32));
-		wr(bus->dma, DMA_TX_LEN, wlen);
 		wr(bus->dma, DMA_RX_LEN, rlen);
 		wr(bus->dma, DMA_EN, 1);
 	} else {

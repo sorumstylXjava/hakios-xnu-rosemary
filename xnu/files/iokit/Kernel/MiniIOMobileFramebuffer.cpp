@@ -611,6 +611,16 @@ IOMobileFramebuffer::start(IOService * provider)
 	fWidth = gFBWidth ? gFBWidth : fPanelWidth;
 	fHeight = gFBHeight ? gFBHeight : fPanelHeight;
 	/*
+	 * The panel still scans LK's buffer: erase its boot text (and the kernel's early console,
+	 * which draws before this driver starts) so iOS paints on a clean screen. Without this the
+	 * text shows through SpringBoard's transparent/black background.
+	 */
+	if (fBase != NULL && fRowBytes != 0) {
+		for (uint32_t y = 0; y < fPanelHeight; y++) {
+			memset(fBase + (size_t) y * fRowBytes, 0, (size_t) fPanelWidth * 4);
+		}
+	}
+	/*
 	 * A panel taller for its width than the iPhone's screen gets the picture at the iPhone's
 	 * proportions, centred, with black above and below -- scaled to the panel's whole height as
 	 * well it came out stretched (the X6826B's 720 x 1640 is 2.28 tall to the iPhone X's 2.17).

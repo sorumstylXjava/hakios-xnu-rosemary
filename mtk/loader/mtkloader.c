@@ -212,6 +212,9 @@ static void bisect_park(void);
 #ifndef LOADER_PAINT
 #define LOADER_PAINT        0
 #endif
+#ifndef PAINT_BASE
+#define PAINT_BASE          0
+#endif
 /*
  * OVL_DUMP: report OVL0's state (SRC_CON, both layers' CON/ADDR/PITCH) into the ramoops console,
  * flushing after every line, then stop. One boot says whether the display engine is on at all and
@@ -641,7 +644,15 @@ static int fb_layer = -1;      /* which OVL0 layer LK's framebuffer is in, -1: t
  * both are looked at. */
 static void display_find(void)
 {
+#if BISECT_AT == 11
+	trace_tag("D0 display_find entered");
+	bisect_park();
+#endif
 	uint32_t src = rd32(OVL0_BASE + OVL_SRC_CON);
+#if BISECT_AT == 12
+	trace_tag("D1 SRC_CON read");
+	bisect_park();
+#endif
 
 	fb_base = LK_FB_BASE;
 	fb_pitch = LK_FB_PITCH;
@@ -655,7 +666,8 @@ static void display_find(void)
 		if (!(src & (1u << layer)) || !(con & 1)) {
 			continue;
 		}
-		if (addr < LK_FB_BASE || addr >= LK_FB_BASE + LK_FB_SIZE) {
+		/* LK may place the buffer anywhere in low DRAM; the DTBO's fb_base_l is not it. */
+		if (addr < 0x40000000u || addr >= 0x80000000u) {
 			continue;
 		}
 		if (pitch < PANEL_W * 4 || pitch > PANEL_W * 4 + 256) {
@@ -4310,7 +4322,8 @@ void mtkloader_main(uint64_t dtb)
 #endif
 #if LOADER_PAINT
 	{
-		volatile uint32_t *fb = (volatile uint32_t *)LK_FB_BASE;
+		uint64_t paint_base = PAINT_BASE ? PAINT_BASE : LK_FB_BASE;
+		volatile uint32_t *fb = (volatile uint32_t *)paint_base;
 		uint32_t words = LK_FB_PITCH / 4;
 
 		for (uint32_t y = 0; y < PANEL_H; y++) {
@@ -4320,7 +4333,7 @@ void mtkloader_main(uint64_t dtb)
 		}
 		plog_reset();
 		dbg_puts("== paint: full screen green at ");
-		dbg_hex(LK_FB_BASE, 16);
+		dbg_hex(paint_base, 16);
 		dbg_puts(" ==\n");
 		plog_flush();
 		for (;;) {
