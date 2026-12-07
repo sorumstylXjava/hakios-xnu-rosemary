@@ -122,6 +122,23 @@
 #define NO_MARKER           0
 #endif
 /*
+ * MMU_STATE_TEST: answer "did LK hand over with the MMU on?" without writing memory. The M bit of
+ * the current EL's SCTLR decides: on, the loader stops with the watchdog still armed, so LK resets
+ * the board every ~36 s (a visible loop); off, it disables the watchdog and sits. Test build only.
+ */
+#ifndef MMU_STATE_TEST
+#define MMU_STATE_TEST      0
+#endif
+/*
+ * ZONE_WRITE_TEST: is the ramoops console zone writable at all this boot? Writes a pattern to a
+ * BSS word and to the zone and reads both back. Both good: watchdog off, silence. The zone does
+ * not take the write: the watchdog is left armed, so the board resets every ~36 s (blink). No
+ * pstore involved, so it works even when nothing can be logged.
+ */
+#ifndef ZONE_WRITE_TEST
+#define ZONE_WRITE_TEST     0
+#endif
+/*
  * RESCUE_LOG_FIRST: one-off recovery build. Take the XNU log that the previous run left in DRAM
  * (rescue_log reads it through the payload's own symbols), put it in ramoops, and go back to
  * Android. Do this before anything that could overwrite DRAM -- in particular before booting
@@ -2280,6 +2297,7 @@ static void watcher_start(void)
 		dbg_delay_ms(10);
 	}
 	out(watcher_started ? ", running\n" : ", not seen\n");
+	plog_flush();   /* keep the answer in DRAM even if XNU hangs before it can hand its log back */
 }
 
 /* ---- starting XNU ---- */
@@ -4033,6 +4051,65 @@ static volatile int stagebands_halt = 1;
 
 void mtkloader_main(uint64_t dtb)
 {
+#if ZONE_WRITE_TEST
+	{
+		static volatile uint32_t bss_word;
+		volatile uint32_t *zone = (volatile uint32_t *)0x4d05f000ULL;
+		uint64_t el, sctlr;
+
+		__asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
+		el >>= 2;
+		if (el == 2) {
+			__asm__ volatile("mrs %0, sctlr_el2" : "=r"(sctlr));
+		} else {
+			__asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+		}
+		if (sctlr & 1) {
+			for (;;) {
+				__asm__ volatile("wfe");    /* MMU on: blink */
+			}
+		}
+		bss_word = 0x12345678u;
+		if (bss_word != 0x12345678u) {
+			for (;;) {
+				__asm__ volatile("wfe");    /* BSS write did not take: blink */
+			}
+		}
+		zone[0] = 0x12345678u;
+		if (zone[0] != 0x12345678u) {
+			for (;;) {
+				__asm__ volatile("wfe");    /* zone not writable: blink */
+			}
+		}
+		wdt_disable();                          /* both writable: silence */
+		for (;;) {
+			__asm__ volatile("wfe");
+		}
+	}
+#endif
+#if MMU_STATE_TEST
+	{
+		uint64_t el, sctlr;
+
+		__asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
+		el >>= 2;
+		if (el == 2) {
+			__asm__ volatile("mrs %0, sctlr_el2" : "=r"(sctlr));
+		} else {
+			__asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+		}
+		if (sctlr & 1) {
+			/* MMU on: leave LK's watchdog alone, so the board resets in ~36 s. */
+			for (;;) {
+				__asm__ volatile("wfe");
+			}
+		}
+		wdt_disable();  /* MMU off: quiet, no loop. */
+		for (;;) {
+			__asm__ volatile("wfe");
+		}
+	}
+#endif
 #if OVL_DUMP
 	plog_reset();
 	dbg_puts("D0 entered\n");
