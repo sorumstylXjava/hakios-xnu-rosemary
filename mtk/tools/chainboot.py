@@ -15,6 +15,7 @@ import gzip
 import hashlib
 import struct
 import sys
+import zlib
 
 CHAIN_OFFSET = 0x40000
 BOOT_PARTITION = 32 << 20
@@ -44,7 +45,20 @@ def main():
     rdo = d[off:off + rdo_size]; off += pages(rdo_size)
     dtb = d[off:off + dtb_size]
 
-    image = gzip.decompress(kernel) if kernel[:2] == b'\x1f\x8b' else kernel
+    appended = b''
+    if kernel[:2] == b'\x1f\x8b':
+        # MTK's images put the kernel's FDT after the gzip stream, not inside it: kernel_size in
+        # the header covers both (Evolution X rosemary: gzip 12153380 + FDT 159105 of 12312485).
+        # Decompress the first gzip member and keep what follows, byte for byte, after the new
+        # stream. zlib, not gzip.decompress(), which would try to read the FDT as a second member.
+        z = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        image = z.decompress(kernel)
+        appended = z.unused_data
+        if appended and appended[:4] != b'\xd0\x0d\xfe\xed':
+            raise SystemExit(f'{src}: {len(appended)} bytes after the kernel gzip, and not an FDT: '
+                             f'this image is not one to chain')
+    else:
+        image = kernel
     assert image[0x38:0x3c] == b'ARM\x64', 'Android kernel is not an arm64 Image'
     linux_image_size = struct.unpack_from('<Q', image, 0x10)[0]
 
@@ -59,7 +73,7 @@ def main():
     blob = bytes(prog) + b'\0' * (CHAIN_OFFSET - len(prog)) + image
     if payload:
         blob = pad(blob, 16) + payload
-    new_kernel = gzip.compress(blob, 9, mtime=0)
+    new_kernel = gzip.compress(blob, 9, mtime=0) + appended
 
     hdr = bytearray(d[:page])
     struct.pack_into('<I', hdr, 8, len(new_kernel))

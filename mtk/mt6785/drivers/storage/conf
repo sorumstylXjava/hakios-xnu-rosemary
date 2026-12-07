@@ -1,0 +1,10 @@
+# mtk/mt6785/drivers/storage/conf: the MT6785's UFS, read only.
+# CONFIG_HAKIOS_<NAME>=y in a defconfig builds a driver into the kernel (docs/drivers-config.md). MediaTek's drivers are
+# `default n`: a configuration has them only when it includes mt6785.config.
+
+driver MTK6785_UFS
+	file    bsd/dev/hakios.mtk6785_ufs.c
+	default n
+	help    the UFS host controller the MT6785 has at 0x11270000 (GIC SPI 104), read only, polled: the GPT of a logical
+	help    unit is read, the partition "xnusys" is found, and it becomes /dev/ufs0 (and /dev/rufs0). With ufs_root=1 it
+	help    is the root instead of the RAM disk. Opening for writing and every write request answer EROFS

@@ -93,7 +93,7 @@ kernel:
 	tools/make-kernel.sh -j$(JOBS)
 
 loader:
-	$(if $(MTK),mtk/loader/build.sh,xnuloader/build.sh)
+	$(if $(MTK),DEVICE=$(DEVICE) mtk/loader/build.sh,xnuloader/build.sh)
 
 # MediaTek (mtk/README.md): the kernel and the RAM disk as mtkloader's payload, and the boot image made of it
 payload:

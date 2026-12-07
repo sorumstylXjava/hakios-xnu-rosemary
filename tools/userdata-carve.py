@@ -36,8 +36,13 @@ firmware would.
 
 What this writes, into DIR: gpt-head.new and gpt-tail.new (the same 8 blocks, with the change),
 and it prints the f2fs size to shrink to and the dd commands that put the two on the phone. It
-refuses unless the old table checks out, userdata is the last partition, and no f2fs segment
+refuses unless the old table checks out, no partition starts inside userdata, and no f2fs segment
 past the new end holds a single valid block.
+
+userdata need not reach the end of the unit: anything that starts after it (on rosemary, the 16 MiB
+flashinfo at last_usable) stays where it is, and NAME is made in the free run between userdata's new
+end and the first of those. --disk names the block device the two saved copies came from (sda unless
+the unit's main LUN is another letter, as on rosemary where it is sdc).
 """
 import re
 import struct
@@ -118,6 +123,12 @@ def main():
     wipe = '--wipe' in args
     if wipe:
         args.remove('--wipe')
+    # which block device the table belongs to (the phone's main LUN: sda on some units, sdc on rosemary)
+    disk_name = 'sda'
+    if '--disk' in args:
+        at = args.index('--disk')
+        disk_name = args[at + 1]
+        del args[at:at + 2]
     if len(args) not in (2, 3):
         sys.exit(__doc__)
     d, gib = args[0], int(args[1])
@@ -137,8 +148,17 @@ def main():
     if len(ud) != 1:
         sys.exit('userdata-carve.py: not exactly one partition named userdata')
     u = ud[0]
-    if any(entries[i]['last'] > entries[u]['last'] for i in used) or entries[u]['last'] != ph['last_usable']:
-        sys.exit('userdata-carve.py: userdata is not the last partition, reaching to the end of the unit')
+    # userdata ends the run of partitions holding the unit's own data; anything starting after it
+    # (`flashinfo` on rosemary) keeps its place, so the new partition stops right before the first of them
+    after = [i for i in used if entries[i]['first'] > entries[u]['last']]
+    if any(entries[i]['first'] <= entries[u]['last'] < entries[i]['last'] for i in used):
+        sys.exit('userdata-carve.py: a partition starts inside userdata')
+    tail_end = min((entries[i]['first'] for i in after), default=ph['last_usable'] + 1) - 1
+    run = tail_end - entries[u]['last']
+    print(f'userdata ends at lba {entries[u]["last"]}; ' + (f'the free run after it is '
+          f'{entries[u]["last"] + 1}..{tail_end} ({run * BS / 2**30:.2f} GiB)' if run > 0
+          else 'nothing free follows it') +
+          ('' if not after else f', then {", ".join(entries[i]["name"] for i in after)} from {tail_end + 1}'))
     if any(e['name'] == name for e in entries):
         sys.exit(f'userdata-carve.py: there is a partition named {name} already')
     free = [i for i, e in enumerate(entries) if e['type'].int == 0]
@@ -147,7 +167,7 @@ def main():
     slot = free[0]
 
     if wipe:
-        new_first = (ph['last_usable'] + 1 - gib * 2**30 // BS) // 512 * 512
+        new_first = (tail_end + 1 - gib * 2**30 // BS) // 512 * 512
         if new_first <= entries[u]['first'] + 256 * 2**20 // BS:
             sys.exit(f'userdata-carve.py: {gib} GiB leaves userdata less than 256 MB')
         part_end = new_first
@@ -155,10 +175,10 @@ def main():
               f'({(part_end - entries[u]["first"]) * BS / 2**30:.2f} GiB), to be made again (fastboot -w): its data goes')
     else:
         part_end, new_first = carve_f2fs(d, gib, entries, u, name)
-    new_last = ph['last_usable']
+    new_last = tail_end
     print(f'{name}: lba {new_first}..{new_last} ({(new_last - new_first + 1) * BS / 2**30:.3f} GiB), '
-          f'entry {slot} (sda{slot + 1} under Android), type APFS container')
-    make_table(d, head, tail, disk, ph, bh, entries, u, slot, name, new_first, new_last, part_end, wipe)
+          f'entry {slot} ({disk_name}{slot + 1} under Android), type APFS container')
+    make_table(d, head, tail, disk, ph, bh, entries, u, slot, name, new_first, new_last, part_end, wipe, disk_name)
 
 
 def carve_f2fs(d, gib, entries, u, name):
@@ -216,7 +236,7 @@ def carve_f2fs(d, gib, entries, u, name):
     return part_end, new_start
 
 
-def make_table(d, head, tail, disk, ph, bh, entries, u, slot, name, new_first, new_last, part_end, wipe):
+def make_table(d, head, tail, disk, ph, bh, entries, u, slot, name, new_first, new_last, part_end, wipe, disk_name):
     # the new table: userdata's end, and one new entry; every other byte as it was
     praw, _, pat = entries_of(head, ph, 0)
     table = bytearray(praw)
@@ -262,10 +282,10 @@ def make_table(d, head, tail, disk, ph, bh, entries, u, slot, name, new_first, n
     tl, tn = ph['entries_lba'], (ph['count'] * ph['entry_size'] + BS - 1) // BS
     print(f'  2. the table: the primary copy, its table (lba {tl}..{tl + tn - 1}) and then its header (lba 1); '
           f'then the backup')
-    print(f'     dd if=gpt-head.new of=/dev/block/sda bs={BS} skip={tl} seek={tl} count={tn} conv=notrunc,fsync')
-    print(f'     dd if=gpt-head.new of=/dev/block/sda bs={BS} skip=1 seek=1 count=1 conv=notrunc,fsync')
-    print(f'     dd if=gpt-tail.new of=/dev/block/sda bs={BS} skip={changed_tail[0]} seek={disk - 8 + changed_tail[0]} '
-          f'count={changed_tail[-1] - changed_tail[0] + 1} conv=notrunc,fsync')
+    print(f'     dd if=gpt-head.new of=/dev/block/{disk_name} bs={BS} skip={tl} seek={tl} count={tn} conv=notrunc,fsync')
+    print(f'     dd if=gpt-head.new of=/dev/block/{disk_name} bs={BS} skip=1 seek=1 count=1 conv=notrunc,fsync')
+    print(f'     dd if=gpt-tail.new of=/dev/block/{disk_name} bs={BS} skip={changed_tail[0]} '
+          f'seek={disk - 8 + changed_tail[0]} count={changed_tail[-1] - changed_tail[0] + 1} conv=notrunc,fsync')
     if wipe:
         print('  3. adb reboot bootloader; fastboot -w   (userdata and metadata made again: Android starts as new)')
     return 0

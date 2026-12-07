@@ -48,15 +48,15 @@ void hakios_buttons_init(void) {}
 #endif
 
 /* MediaTek's (mtk/mt6768/drivers/; the TD4160 is the X6826B's, in its device repository) */
-#if !defined(HAKIOS_TCM) && !defined(HAKIOS_MT6833_TOUCH)
+#if !defined(HAKIOS_TCM) && !defined(HAKIOS_MT6833_TOUCH) && !defined(HAKIOS_MTK6785_TOUCH)
 void hakios_tcm_init(void) {}
 #endif
 
-#if !defined(HAKIOS_MTK_KEYS) && !defined(HAKIOS_MT6833_KEYS)
+#if !defined(HAKIOS_MTK_KEYS) && !defined(HAKIOS_MT6833_KEYS) && !defined(HAKIOS_MTK6785_KEYS)
 void hakios_mtk_keys_init(void) {}
 #endif
 
-#if !defined(HAKIOS_MALI) && !defined(HAKIOS_MT6833_MALI)
+#if !defined(HAKIOS_MALI) && !defined(HAKIOS_MT6833_MALI) && !defined(HAKIOS_MTK6785_MALI)
 void hakios_mali_init(void) {}
 bool hakios_mali_ready(void) { return false; }
 /* nothing keeps lines for the end of the log without it: they are only said */
@@ -90,7 +90,7 @@ void hakios_mtk_emmc_devfs(void) {}
 int hakios_mtk_emmc_root(__unused dev_t *root) { return ENXIO; }      /* IOFindBSDRoot then says emmc_root=1 cannot be */
 #endif
 
-#ifndef HAKIOS_MT6833_UFS
+#if !defined(HAKIOS_MT6833_UFS) && !defined(HAKIOS_MTK6785_UFS)
 void hakios_mtk_ufs_devfs(void) {}
 int hakios_mtk_ufs_root(__unused dev_t *root) { return ENXIO; }       /* IOFindBSDRoot then says ufs_root=1 cannot be */
 #endif

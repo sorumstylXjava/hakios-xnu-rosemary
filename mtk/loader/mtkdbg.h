@@ -2,9 +2,10 @@
  * Debug output for bare-metal code on the X6826B (MT6768) that runs with the MMU off:
  *
  *  - plog_*: the ramoops console zone that Android's pstore keeps across a warm reset. What is
- *    written here shows up after the next Android boot as /sys/fs/pstore/console-ramoops-0.
- *    Zone layout from Android's ramoops (mem 0x4d010000 size 0xe0000, console 0x40000): dump
- *    records first, then console at 0x4d09f000. Header: sig "DBGC", start (next write), size.
+ *    written here shows up after the next Android boot as /sys/fs/pstore/console-ramoops on a
+ *    4.14 kernel (console-ramoops-0 on 4.19). Zone layout from 4.14 Android's ramoops (mem
+ *    0x4d010000 size 0xe0000, console 0x40000 twice): dump records first, then console and
+ *    bconsole at 0x4d09f000. Header: sig "DBGC", start (next write), size.
  *  - fbcon_*: text on the panel. The panel is video mode (td4160, BURST_VDO): OVL0 layer 0
  *    scans LK's framebuffer continuously, so pixels written there appear on the next frame.
  *    OVL0 has per-pixel alpha enabled (LK sets aen=1), so every pixel needs alpha 0xff.
@@ -17,14 +18,9 @@
 
 #include <stdint.h>
 #include "font8x16.h"
+#include "board.h"
 
-#define RAMOOPS_CONSOLE      0x4d09f000ULL
-#define RAMOOPS_CONSOLE_SIZE 0x40000u
 #define RAMOOPS_SIG          0x43474244u
-/* the pmsg zone: Android's request for one XNU boot comes in it (boot-xnu.sh), the kernel's lines for the
- * host go out in it (kern.redwood.host_keep) */
-#define RAMOOPS_PMSG         0x4d0e0000ULL
-#define RAMOOPS_PMSG_SIZE    0x10000u
 
 #define TOPRGU_BASE          0x10007000ULL
 #define TOPRGU_MODE          (TOPRGU_BASE + 0x00)
@@ -35,21 +31,18 @@
 #define TOPRGU_RESTART_KEY   0x1971u
 #define TOPRGU_SWRST_KEY     0x1209u
 
-/* LK's framebuffer (mblock "framebuffer"), the layer LK shows the logo on. */
-#define LK_FB_BASE           0x787b0000ULL
-#define LK_FB_SIZE           0x1050000ULL
-#define LK_FB_PITCH          2944u      /* 736 pixels: LK aligns the width to 32 */
-#define PANEL_W              720u
-#define PANEL_H              1640u
+/* LK's framebuffer and panel: now per board (board.h and the device's loader.h). */
 
 #define DISP_MUTEX_EN        0x14001020ULL
 #define DISP_MUTEX_RUN       0x14001024ULL
 
-#define OVL0_BASE            0x1400b000ULL
 #define OVL_SRC_CON          0x02c      /* a bit per layer the hardware composes */
 #define OVL_L0_CON           0x030
 #define OVL_L0_PITCH         0x044
 #define OVL_L0_ADDR          0xf40
+#define OVL_L1_CON           0x050
+#define OVL_L1_PITCH         0x064
+#define OVL_L1_ADDR          0xf60
 
 static inline uint32_t rd32(uint64_t a) { return *(volatile uint32_t *)a; }
 static inline void wr32(uint64_t a, uint32_t v) { *(volatile uint32_t *)a = v; }
@@ -110,6 +103,7 @@ struct ramoops_hdr {
 	uint32_t size;
 };
 
+#if RAMOOPS_CONSOLE
 #define PLOG_HDR  ((volatile struct ramoops_hdr *)RAMOOPS_CONSOLE)
 #define PLOG_DATA ((volatile char *)(RAMOOPS_CONSOLE + sizeof(struct ramoops_hdr)))
 #define PLOG_CAP  (RAMOOPS_CONSOLE_SIZE - sizeof(struct ramoops_hdr))
@@ -139,6 +133,11 @@ static inline void plog_putc(char c)
 	PLOG_HDR->start = at;
 	PLOG_HDR->size = size;
 }
+#else
+/* No pstore zone on this board (yet): the screen is the only place for the log. */
+static inline void plog_reset(void) {}
+static inline void plog_putc(char c) { (void)c; }
+#endif
 
 /* ---- framebuffer text ---- */
 

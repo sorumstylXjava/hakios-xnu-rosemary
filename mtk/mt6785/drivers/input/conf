@@ -1,0 +1,18 @@
+# mtk/mt6785/drivers/input/conf: the MT6785's keys and touch screen.
+# CONFIG_HAKIOS_<NAME>=y in a defconfig builds a driver into the kernel (docs/drivers-config.md). MediaTek's drivers are
+# `default n`: a configuration has them only when it includes mt6785.config.
+
+driver MTK6785_KEYS
+	file    bsd/dev/hakios.mtk6785_keys.c
+	default n
+	help    the power and volume keys of an MT6785 phone through the keypad at 0x10010000 (keys 0 and 1) and the
+	help    MT6359 PMIC's power key through the PMIC wrapper at 0x1000d000 (TOPSTATUS 0x2a, bit 1), buttons=2.
+	help    The pin map is the one the Redmi Note 10S's device tree has; another MT6785 phone checks its own
+
+driver MTK6785_TOUCH
+	file    bsd/dev/hakios.mtk6785_touch.c
+	default n
+	help    the FocalTech FT5452 of an MT6785 phone (Redmi Note 10S, touchscreen=2): I2C0 at 0x38, its report read
+	help    through the controller's AP-DMA, the MT6360's LDO2 (VTP, 2.8 V) on I2C5 at 0x64 with its CRC8, reset
+	help    GPIO2 and IRQ GPIO1 polled. The chip runs its own firmware; nothing is loaded. Fingers are placed in
+	help    the 750x1624 picture centred on the 1080x2400 panel (MiniIOMobileFramebuffer.cpp, fbfit=3)

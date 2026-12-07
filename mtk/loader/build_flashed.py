@@ -3,7 +3,7 @@
 Pack xnu-flashed-slot_a.img: mtkloader, then Android's kernel, then the XNU payload, in the
 rooted Android boot image (backup/boot_a_magisk.img by default; its ramdisk, dtb and cmdline
 are kept). Booting it runs XNU once, then Android comes back with XNU's log in
-/sys/fs/pstore/console-ramoops-0 (see mtkloader/mtkloader.c).
+/sys/fs/pstore/console-ramoops (4.14) or console-ramoops-0 (4.19), see mtkloader/mtkloader.c.
 
   build_flashed.py [android-boot.img]
 """

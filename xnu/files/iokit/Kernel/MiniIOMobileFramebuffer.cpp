@@ -516,6 +516,10 @@ IOMobileFramebuffer::publishModes(void)
 #define FLIP_OVL0               0x14005000ULL           /* MT6833: disp_ovl0@14005000 */
 #define FLIP_LK_FB_BASE         0x60000000ULL           /* MT6833 dynamic LK FB range */
 #define FLIP_LK_FB_SIZE         0x30000000ULL           /* 768 MB window */
+#elif defined(HAKIOS_MTK6785_UFS) || defined(HAKIOS_MTK6785_KEYS)
+#define FLIP_OVL0               0x14008000ULL           /* MT6785: disp_ovl0@14008000 (rosemary.dts/mt6785.dts) */
+#define FLIP_LK_FB_BASE         0x7e605000ULL           /* LK framebuffer, chosen/videolfb-fb_base_l */
+#define FLIP_LK_FB_SIZE         0x17e8000ULL            /* chosen/videolfb-vramSize */
 #else
 #define FLIP_OVL0               0x1400b000ULL           /* MT6768: OVL0_BASE */
 #define FLIP_LK_FB_BASE         0x787b0000ULL
@@ -565,23 +569,29 @@ IOMobileFramebuffer::start(IOService * provider)
 {
 	thread_t thread;
 
+	IOLog("MTKFB: start vinfo=%p %ux%u depth %u rb %u\n", (void *) vinfo.v_baseaddr, vinfo.v_width,
+	    vinfo.v_height, vinfo.v_depth, vinfo.v_rowbytes);
 	if (!IOService::start(provider)) {
 		return false;
 	}
+	IOLog("MTKFB: IOService::start done\n");
 	if (vinfo.v_baseaddr == 0 || vinfo.v_width == 0 || vinfo.v_height == 0 || vinfo.v_depth != 32) {
 		IOLog("MiniIOMobileFramebuffer: no usable boot framebuffer (%ux%u, depth %u)\n", vinfo.v_width, vinfo.v_height,
 		    vinfo.v_depth);
 		return false;
 	}
+	IOLog("MTKFB: usable framebuffer\n");
 	if (gMeasure && kernel_thread_start(measurePanel, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
 	fLock = IOLockAlloc();
 	fSwapLock = IOLockAlloc();
+	IOLog("MTKFB: starting the presenter\n");
 	if (kernel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
 		IOLog("MiniIOMobileFramebuffer: no thread to put frames on the panel with\n");
 		return false;
 	}
+	IOLog("MTKFB: presenter started\n");
 	thread_set_thread_name(thread, "frames to the panel");
 	thread_deallocate(thread);
 	fThreads = gThreads >= 1 && gThreads <= 8 ? gThreads : 1;
@@ -663,7 +673,9 @@ IOMobileFramebuffer::start(IOService * provider)
 		IOLog("MiniIOMobileFramebuffer: the picture one to one: %u of its %u columns, the panel's rows from %u\n",
 		    fWidth - 2 * fCropX, fWidth, (vinfo.v_height - fHeight) / 2);
 	}
+	IOLog("MTKFB: flipStart\n");
 	flipStart();
+	IOLog("MTKFB: flipStart done\n");
 	fColumn = IONewZero(uint32_t, fPanelWidth);
 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
 	fDiff = gDiff != 0;
@@ -700,9 +712,12 @@ IOMobileFramebuffer::start(IOService * provider)
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	/* for who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over */
 	setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
+	IOLog("MTKFB: publishModes\n");
 	publishModes();
+	IOLog("MTKFB: publishModes done\n");
 	setName("disp0");
 	registerService();
+	IOLog("MTKFB: ready\n");
 	return true;
 }
 
@@ -1351,6 +1366,7 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 void
 IOMobileFramebuffer::presenterMain(void * self, wait_result_t result __unused)
 {
+	IOLog("MTKFB: presenterMain entered\n");
 	((IOMobileFramebuffer *) self)->presenter();
 }
 

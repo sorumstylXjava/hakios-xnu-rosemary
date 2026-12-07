@@ -21,5 +21,5 @@ adb -s $S reboot
 sleep 15
 for i in $(seq 1 100); do [ "$(adb -s $S get-state 2>/dev/null)" = device ] && break; sleep 3; done
 sleep 3
-adb -s $S shell 'su -c "cat /sys/fs/pstore/console-ramoops-0"' > "$ROOT/logs/gpu-probe.log" 2>/dev/null
+adb -s $S shell 'su -c "cat /sys/fs/pstore/console-ramoops-0 /sys/fs/pstore/console-ramoops 2>/dev/null"' > "$ROOT/logs/gpu-probe.log" 2>/dev/null
 sed -n '/GPU probe ==/,/GPU probe done/p' "$ROOT/logs/gpu-probe.log"

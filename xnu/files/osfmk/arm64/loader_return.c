@@ -71,8 +71,11 @@ static bool     loader_return_entered;
 static uint64_t loader_l1[512] __attribute__((aligned(4096)));
 static uint64_t loader_l2[512] __attribute__((aligned(4096)));
 
-static uint32_t loader_log_ring_at;      /* where the next character goes in the ring */
-static bool     loader_log_wrapped;
+/* Global, not static: the loader finds the log through the kernel's symbol table and needs the
+ * ring's write point and wrapped flag too (mtkloader.c find_syms/watcher). A local symbol is not
+ * in the payload's table, and the watcher/rescue then silently does nothing. */
+uint32_t loader_log_ring_at;      /* where the next character goes in the ring */
+bool     loader_log_wrapped;
 static bool     loader_log_linear;       /* the pieces have been put in order: only appending from now on */
 static char     loader_log_scratch[LOADER_LOG_RING];
 
@@ -85,6 +88,23 @@ static char     loader_log_scratch[LOADER_LOG_RING];
 static uint32_t loader_log_lock;
 
 static void loader_log_put_locked(char c);
+
+/*
+ * A hang never reaches loader_jump(), and that is the only place that cleans the log today:
+ * everything still dirty in the caches dies with the reset, and the tail -- the part that
+ * says why the kernel stopped -- is what a hang leaves there. Make the log visible as it is
+ * written: finish a line (a newline, or the end of a 64-byte line), then publish the state
+ * words, so a reader never sees a length that runs past the characters it can read.
+ */
+static void
+loader_log_publish(const char *last)
+{
+	__asm__ volatile("dc cvac, %0" : : "r"((uintptr_t)last & ~(uintptr_t)63) : "memory");
+	__asm__ volatile("dc cvac, %0" : : "r"((uintptr_t)&loader_log_len & ~(uintptr_t)63) : "memory");
+	__asm__ volatile("dc cvac, %0" : : "r"((uintptr_t)&loader_log_ring_at & ~(uintptr_t)63) : "memory");
+	__asm__ volatile("dc cvac, %0" : : "r"((uintptr_t)&loader_log_wrapped & ~(uintptr_t)63) : "memory");
+	__asm__ volatile("dsb sy" ::: "memory");
+}
 
 void
 loader_log_putc(char c)
@@ -141,15 +161,23 @@ loader_log_put_locked(char c)
 	if (loader_log_linear || loader_log_len < LOADER_LOG_HEAD) {
 		if (loader_log_len < LOADER_LOG_SIZE) {
 			loader_log[loader_log_len++] = c;
+			if (c == '\n' || (loader_log_len & 63) == 0) {
+				loader_log_publish(&loader_log[loader_log_len - 1]);
+			}
 		}
 	} else {
-		loader_log[LOADER_LOG_HEAD + loader_log_ring_at] = c;
+		uint32_t at = LOADER_LOG_HEAD + loader_log_ring_at;
+
+		loader_log[at] = c;
 		if (++loader_log_ring_at == LOADER_LOG_RING) {
 			loader_log_ring_at = 0;
 			loader_log_wrapped = true;
 		}
 		if (!loader_log_wrapped) {
 			loader_log_len = LOADER_LOG_HEAD + loader_log_ring_at;
+		}
+		if (c == '\n' || ((at + 1) & 63) == 0) {
+			loader_log_publish(&loader_log[at]);
 		}
 	}
 }

@@ -14,5 +14,5 @@ fastboot -s $S flash boot_a "$ROOT/xnu-flashed-slot_a.img" >/dev/null 2>&1
 fastboot -s $S reboot >/dev/null 2>&1
 for i in $(seq 1 90); do [ "$(adb -s $S get-state 2>/dev/null)" = device ] && break; sleep 3; done
 sleep 3
-adb -s $S shell 'su -c "cat /sys/fs/pstore/console-ramoops-0"' > "$ROOT/logs/touch-probe.log" 2>/dev/null
+adb -s $S shell 'su -c "cat /sys/fs/pstore/console-ramoops-0 /sys/fs/pstore/console-ramoops 2>/dev/null"' > "$ROOT/logs/touch-probe.log" 2>/dev/null
 sed -n '/touch screen probe/,/^$/p' "$ROOT/logs/touch-probe.log"

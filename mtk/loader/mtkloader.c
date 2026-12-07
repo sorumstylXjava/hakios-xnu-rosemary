@@ -11,7 +11,8 @@
  *   DONE     XNU came back to us (panic, early exception, orderly end) and its log was saved
  *            then: start Android.
  *
- * The log ends up in /sys/fs/pstore/console-ramoops-0 under Android. See mtkdbg.h for the
+ * The log ends up in /sys/fs/pstore/console-ramoops (4.14 kernels) or
+ * /sys/fs/pstore/console-ramoops-0 (4.19 kernels) under Android. See mtkdbg.h for the
  * screen and ramoops output.
  *
  * Display: the panel is video mode and keeps scanning OVL0 layer 0 (LK's framebuffer,
@@ -23,15 +24,16 @@
 #include <stddef.h>
 #include "mtkdbg.h"
 #include "msdc.h"
+#if BOARD_TOUCH_TCM
 #include "mtkspi.h"
 #include "tcm.h"
+#endif
 #include "../../xnuloader/identity.h"   /* made from your IPSW by xnuloader/mkidentity.sh */
 
-/* XNU's view of memory: one contiguous range that nothing else (LK, Android, TEE, ATF, the
- * framebuffer) uses; 0xc0000000-0xfe000000 is free DRAM on this board. */
-#define XNU_PHYS_BASE       0xc0000000ULL
-#define XNU_MEM_SIZE        0xfe000000ULL       /* up to dramc-rk1 at 0x1bffff000; room for the system image */
-/* Where the system image is put, clear of the kernel, as xnuloader does it (RESIDENT_RD_OFFSET). */
+/* XNU's view of memory: set per board (board.h and the device's loader.h). The X6826B's is one
+ * contiguous range that nothing else (LK, Android, TEE, ATF, the framebuffer) uses;
+ * 0xc0000000-0xfe000000 is free DRAM on that board. A board that has not chosen one sets
+ * BOARD_XNU_MEM_SIZE to 0 and run_xnu() refuses. */
 #define SYSTEM_PA           (XNU_PHYS_BASE + 0x08000000ULL)
 #define SYSTEM_PART         "xnusys"
 /* 0: all of it. Smaller is for trying the path out: packfs will not mount a half image. */
@@ -50,6 +52,119 @@
 /* Seconds after which the second core takes a snapshot of XNU and resets; 0: no watcher. */
 #ifndef XNU_WATCH_SECONDS
 #define XNU_WATCH_SECONDS   0
+#endif
+
+/*
+ * The watcher saves the kernel's log into ramoops this often, so a hang (or a manual reset)
+ * never costs more than this many seconds of log: the data is in pstore long before the
+ * watchdog timeout. 0 disables the periodic snapshot (the timeout still saves one).
+ */
+#ifndef XNU_LOG_SAVE_SECONDS
+#define XNU_LOG_SAVE_SECONDS 10
+#endif
+
+/*
+ * XNU_RETURN_HOLD: when XNU hands its log back by itself (loader_return_after), keep it on the
+ * screen and in ramoops instead of resetting. A reset would boot the loader again, and its
+ * plog_reset() would drop the very log that was just saved. The host reads it after a manual
+ * reset to fastboot (slot a). Used for test builds; production returns to Android.
+ */
+#ifndef XNU_RETURN_HOLD
+#define XNU_RETURN_HOLD      0
+#endif
+
+/*
+ * RESCUE_LOG_NOW: do not start XNU at all. A previous test left the kernel dead in DRAM
+ * (a hang, then a manual reset); read its static message buffer back through the payload's
+ * symbols, write it into ramoops, then chain Android. Used once, to get the log of a run
+ * whose timer never fired. Off in every normal build.
+ */
+#ifndef RESCUE_LOG_NOW
+#define RESCUE_LOG_NOW      0
+#endif
+/*
+ * MARKER_CLEAR: one-off recovery build. A previous XNU run left MARK_RUNNING in the bprz word;
+ * every later boot then calls rescue_log(), which reads the old kernel's page tables and message
+ * buffer and can crash when that state is stale (lk_crash, back to fastboot). This build clears
+ * the marker and chains Android, without starting XNU. Off in every normal build.
+ */
+/*
+ * MARKER_ZERO: one-off recovery build. Clear the run-state word, clean the caches over it (a
+ * plain marker_set() leaves the store in the cache and a reset drops it), and stop. The next
+ * boot of a normal image then sees a clean word and runs XNU. Test build only.
+ */
+#ifndef MARKER_ZERO
+#define MARKER_ZERO         0
+#endif
+/*
+ * MARKER_CLEAR_FIRST: one-time recovery inside a normal build. A MARK_DONE word left by an
+ * earlier run would send this boot to chain_android() before XNU ever starts; clear it (and
+ * flush) so the run continues. A MARK_RUNNING word is left alone: that is a hang whose log
+ * rescue_log() still has to take.
+ */
+#ifndef MARKER_CLEAR_FIRST
+#define MARKER_CLEAR_FIRST  0
+#endif
+/*
+ * MARKER_ZERO_ONCE: clear any run-state word (DONE, RUNNING or garbage) and go on. For the first
+ * boot after a build change, when the old word belongs to a kernel whose symbols this payload no
+ * longer has -- a rescue would read the wrong memory.
+ */
+#ifndef MARKER_ZERO_ONCE
+#define MARKER_ZERO_ONCE    0
+#endif
+/*
+ * NO_MARKER: the board's run-state word is not used at all -- no reads, no writes, no rescue.
+ * For bringing a new kernel up when the word left in DRAM belongs to another build and every
+ * marker path (clear, rescue) would read or write memory that no longer means what it did.
+ */
+#ifndef NO_MARKER
+#define NO_MARKER           0
+#endif
+/*
+ * RESCUE_LOG_FIRST: one-off recovery build. Take the XNU log that the previous run left in DRAM
+ * (rescue_log reads it through the payload's own symbols), put it in ramoops, and go back to
+ * Android. Do this before anything that could overwrite DRAM -- in particular before booting
+ * Android again. Test build only.
+ */
+#ifndef RESCUE_LOG_FIRST
+#define RESCUE_LOG_FIRST    0
+#endif
+/*
+ * SKIP_DISPLAY: never touch OVL0/DSI. When LK hands the kernel over with the display block already
+ * powered down, the first MMIO read in display_find() can hang the core and XNU is never reached.
+ * The loader's own text is lost, but the kernel brings up its framebuffer and the log still goes
+ * to ramoops. Test build only.
+ */
+#ifndef SKIP_DISPLAY
+#define SKIP_DISPLAY        0
+#endif
+/*
+ * LOADER_TRACE: write T0..T4 into the ramoops console, cleaning the caches after each one, then
+ * stop. The last T that arrives says which early call hangs on this boot: marker_get(), the
+ * watchdog writes, display_find() (OVL0 MMIO) or fbcon_init(). Test build only.
+ */
+#ifndef LOADER_TRACE
+#define LOADER_TRACE        0
+#endif
+/*
+ * LOADER_PAINT: fill the whole panel from LK's framebuffer address and stop. No OVL0/DSI MMIO at
+ * all: if the panel turns green, the board's framebuffer address is the one the display scans and
+ * a failed picture later is the kernel driver's, not the address. Test build only.
+ */
+#ifndef LOADER_PAINT
+#define LOADER_PAINT        0
+#endif
+/*
+ * OVL_DUMP: report OVL0's state (SRC_CON, both layers' CON/ADDR/PITCH) into the ramoops console,
+ * flushing after every line, then stop. One boot says whether the display engine is on at all and
+ * which buffer it scans -- the panel itself may be holding LK's picture in command mode.
+ */
+#ifndef OVL_DUMP
+#define OVL_DUMP            0
+#endif
+#ifndef MARKER_CLEAR
+#define MARKER_CLEAR        0
 #endif
 /*
  * How many processors the device tree offers the kernel. It takes them from the head of
@@ -102,6 +217,46 @@ static const uint8_t core_order[8] = { 0, 7, 6, 1, 2, 3, 4, 5 };
 #define MENU_DEFAULT_XNU    0
 #endif
 /*
+ * 1: do not start anything. Write a crumb to the ramoops console, paint a colour that says
+ * whether the run-state marker was already there, and stop on the spot. Test builds only: one
+ * boot of this image proves whether LK starts the program from the slot it booted and whether
+ * DRAM keeps the marker across a manual reset (see mtkloader_main).
+ */
+#ifndef LOADER_SELFTEST
+#define LOADER_SELFTEST     0
+#endif
+/*
+ * 1: paint one horizontal band of the LK framebuffer at each step of the entry path, before
+ * the menu and before anything that touches a peripheral, then stop. A full-size build (the
+ * normal code stays compiled behind a volatile guard), so it runs from the same slot and the
+ * same way as the loader that is known to work. The bands say how far the program got when
+ * the screen is all there is to read: 0 red after entry, 1 green after marker_get(), 2 blue
+ * after wdt_disable(), 3 yellow after display_find(), 4 magenta after fbcon_init(). Test build
+ * only: -DLOADER_STAGEBANDS=1.
+ */
+#ifndef LOADER_STAGEBANDS
+#define LOADER_STAGEBANDS    0
+#endif
+/*
+ * 1: write a line into the ramoops console before each early step and keep going, so one boot
+ * says both whether LK started this program from the slot it booted and where it stopped:
+ * "entered", "marker_get returned", "wdt_disable returned", "display ready". Nothing is painted
+ * and nothing halts -- if all is well the normal boot follows and its log lands after the tags.
+ * Test build only: -DLOADER_ENTRYTAG=1.
+ */
+#ifndef LOADER_ENTRYTAG
+#define LOADER_ENTRYTAG     0
+#endif
+/*
+ * 1: write one line into the ramoops console, clean the caches over the zone and stop. The one
+ * question no earlier test could answer -- whether LK enters this program at all when the display
+ * and pstore both stay silent -- with a store that does not depend on the cache state the program
+ * was entered with. Test build only: -DLOADER_FLUSHTAG=1.
+ */
+#ifndef LOADER_FLUSHTAG
+#define LOADER_FLUSHTAG      0
+#endif
+/*
  * 1: the kernel's text console on the screen (-v). It is a slow way to run -- scrolling reads
  * the whole framebuffer back -- and iOS cannot draw while it is on, so a real boot goes without
  * it and the log comes back through the loader instead (v_display = 1 says "graphics mode").
@@ -121,12 +276,25 @@ static const uint8_t core_order[8] = { 0, 7, 6, 1, 2, 3, 4, 5 };
  * 1: the system image stays on the eMMC and the kernel reads it as it needs it (emmc_root=1,
  * bsd/dev/redwood_emmc.c), the default; 0: it is read into DRAM here as md0 -- 2.4 GB of the kernel's 4 GB,
  * wired from the start, and three and a half minutes of every boot (run 320).
+ *
+ * emmc_root is the MT6768's path. A UFS board (MT6785/rosemary) must not take it: the eMMC driver is
+ * not built there, and the boot ends in IOFindBSDRoot's panic. XNU_ROOT_UFS is that board's switch --
+ * ufs_root=1, mtk/mt6785/drivers/storage/hakios.mtk6785_ufs.c -- and it needs the "xnusys" partition
+ * to exist on the UFS's GPT; without one the kernel panics just the same, so the board leaves it 0
+ * until the partition is made. With both 0 the root is the RAM disk (rd=md0) alone.
  */
 #ifndef XNU_ROOT_EMMC
 #define XNU_ROOT_EMMC       1
 #endif
-#if XNU_ROOT_EMMC
-#define XNU_ROOT_ARG        "rd=md0 emmc_root=1"     /* (rd=md0 for libignition's "ramdisk" boot) */
+#ifndef XNU_ROOT_UFS
+#define XNU_ROOT_UFS        0
+#endif
+#if XNU_ROOT_EMMC && XNU_ROOT_UFS
+#error "XNU_ROOT_EMMC and XNU_ROOT_UFS are one board's two halves: pick one"
+#elif XNU_ROOT_UFS
+#define XNU_ROOT_ARG        "rd=md0 ufs_root=1"      /* (rd=md0 for libignition's "ramdisk" boot) */
+#elif XNU_ROOT_EMMC
+#define XNU_ROOT_ARG        "rd=md0 emmc_root=1"
 #else
 #define XNU_ROOT_ARG        "rd=md0"
 #endif
@@ -140,8 +308,8 @@ static const uint8_t core_order[8] = { 0, 7, 6, 1, 2, 3, 4, 5 };
 #define KERNEL_PA           0x40080000ULL
 #define CHAIN_STUB_PA       0x4a000000ULL
 
-/* Run state, kept in DRAM across the watchdog reset (three copies: a bit may flip). */
-#define MARKER_PA           0x80000000ULL
+/* Run state, kept in DRAM across the watchdog reset (three copies: a bit may flip). The address
+ * is the board's (MARKER_PA in board.h); 0 means not measured, and marker_set/get do nothing. */
 #define MARK_RUNNING        0x4e52584eu /* "NXRN" */
 #define MARK_DONE           0x4e44584eu /* "NXDN" */
 
@@ -223,6 +391,8 @@ struct payload_info {
 	uint32_t kernel_size;
 	const uint8_t *ramdisk;
 	uint32_t ramdisk_size;
+	const uint8_t *system;          /* "system": a whole system image in the payload (a RAM boot) */
+	uint32_t system_size;
 	const char *kernel_version;     /* kernel.ver (xnuloader/mkpayload.py): the kernel gets it as hakios_kver= */
 };
 
@@ -328,8 +498,6 @@ int strcmp(const char *s1, const char *s2)
 
 /* ---- output: screen + ramoops + UART ---- */
 
-#define MT6768_UART_BASE 0x11002000ULL
-
 static void uart_putc(char c)
 {
 	uint32_t timeout = 20000;
@@ -386,60 +554,113 @@ static void out_dec(uint64_t v)
 
 static void marker_set(uint32_t v)
 {
+#if MARKER_PA && !NO_MARKER
 	for (int i = 0; i < 3; i++) {
 		wr32(MARKER_PA + 64 * i, v);
 	}
+#else
+	(void)v;
+#endif
 }
 
 static uint32_t marker_get(void)
 {
+#if MARKER_PA && !NO_MARKER
 	uint32_t a = rd32(MARKER_PA), b = rd32(MARKER_PA + 64), c = rd32(MARKER_PA + 128);
 	return (a == b || a == c) ? a : (b == c ? b : 0);
+#else
+	return 0;
+#endif
 }
 
 /* ---- the display ---- */
 
 static uint64_t fb_base;
 static uint32_t fb_pitch;
+static int fb_layer = -1;      /* which OVL0 layer LK's framebuffer is in, -1: the board's fallback */
 
-/* LK's layer as OVL0 scans it, if it is where LK said; LK's values otherwise. */
+/* LK's layer as OVL0 scans it, if it is where LK said; LK's values otherwise. LK on MT6785 leaves
+ * the picture in layer 0 or layer 1 depending on the handoff (the begonia port reads both), so
+ * both are looked at. */
 static void display_find(void)
 {
-	uint32_t addr = rd32(OVL0_BASE + OVL_L0_ADDR);
-	uint32_t pitch = rd32(OVL0_BASE + OVL_L0_PITCH) & 0xffff;
+	uint32_t src = rd32(OVL0_BASE + OVL_SRC_CON);
 
 	fb_base = LK_FB_BASE;
 	fb_pitch = LK_FB_PITCH;
-	if (addr >= LK_FB_BASE && addr < LK_FB_BASE + LK_FB_SIZE && pitch >= PANEL_W * 4 && pitch <= 4096) {
+	fb_layer = -1;
+	for (int layer = 0; layer < 2; layer++) {
+		uint32_t con = rd32(OVL0_BASE + (layer ? OVL_L1_CON : OVL_L0_CON));
+		uint32_t pitch = rd32(OVL0_BASE + (layer ? OVL_L1_PITCH : OVL_L0_PITCH)) & 0xffff;
+		uint32_t addr = rd32(OVL0_BASE + (layer ? OVL_L1_ADDR : OVL_L0_ADDR));
+		uint32_t dim = rd32(OVL0_BASE + (layer ? 0x058 : 0x038));
+
+		if (!(src & (1u << layer)) || !(con & 1)) {
+			continue;
+		}
+		if (addr < LK_FB_BASE || addr >= LK_FB_BASE + LK_FB_SIZE) {
+			continue;
+		}
+		if (pitch < PANEL_W * 4 || pitch > PANEL_W * 4 + 256) {
+			continue;
+		}
 		fb_base = addr;
 		fb_pitch = pitch;
+		fb_layer = layer;
+		out("OVL0 layer ");
+		out_dec((uint32_t)layer);
+		out(" scans ");
+		out_hex(addr);
+		out(", pitch ");
+		out_dec(pitch);
+		out(", dim ");
+		out_hex(dim);
+		out("\n");
+		break;
+	}
+	if (fb_layer < 0) {
+		out("OVL0: LK's layer not where it was expected; using the board's framebuffer ");
+		out_hex(fb_base);
+		out(", pitch ");
+		out_dec(fb_pitch);
+		out("\n");
 	}
 }
 
 /* Opaque pixels only from here on: XNU's console writes alpha 0. */
 static void display_alpha_off(void)
 {
-	uint32_t con = rd32(OVL0_BASE + OVL_L0_CON);
-	wr32(OVL0_BASE + OVL_L0_CON, con & ~(1u << 8));
-	out("OVL0 L0_CON ");
+	int layer = fb_layer >= 0 ? fb_layer : 0;
+	uint32_t at = layer ? OVL_L1_CON : OVL_L0_CON;
+	uint32_t con = rd32(OVL0_BASE + at);
+
+	wr32(OVL0_BASE + at, con & ~(1u << 8));
+	out("OVL0 L");
+	out_dec((uint32_t)layer);
+	out("_CON ");
 	out_hex(con);
 	out(" -> ");
-	out_hex(rd32(OVL0_BASE + OVL_L0_CON));
+	out_hex(rd32(OVL0_BASE + at));
 
+#if BOARD_DISPLAY_DROP_EXTRA_LAYERS
 	/*
-	 * LK composes two layers: layer 0 is the picture, and layer 3 is its own overlay with the
-	 * warning it prints on an unlocked phone ("Orange State: your device has been unlocked"),
-	 * from a buffer of its own. Nothing of iOS writes to that buffer, so the words stayed on
-	 * top of the home screen. Leave the overlay's layers out of what the hardware composes.
+	 * LK composes extra layers: on the X6826B layer 3 is its own overlay with the warning it
+	 * prints on an unlocked phone ("Orange State: ..."), from a buffer of its own. Nothing of
+	 * iOS writes to that buffer, so the words stayed on top of the home screen. Leave only the
+	 * layer the framebuffer is in.
 	 */
 	uint32_t src = rd32(OVL0_BASE + OVL_SRC_CON);
-	wr32(OVL0_BASE + OVL_SRC_CON, src & 1u);
-	wr32(DISP_MUTEX_EN, 1);
-	wr32(DISP_MUTEX_RUN, 1);
+
+	wr32(OVL0_BASE + OVL_SRC_CON, src & (1u << layer));
 	out(", SRC_CON ");
 	out_hex(src);
 	out(" -> ");
 	out_hex(rd32(OVL0_BASE + OVL_SRC_CON));
+#endif
+#if BOARD_DISPLAY_MUTEX
+	wr32(DISP_MUTEX_EN, 1);
+	wr32(DISP_MUTEX_RUN, 1);
+#endif
 	out("\n");
 }
 
@@ -477,6 +698,9 @@ static int parse_payload(struct payload_info *pi)
 		} else if (strcmp(e->name, "ramdisk") == 0) {
 			pi->ramdisk = p + sizeof(*e);
 			pi->ramdisk_size = e->size;
+		} else if (strcmp(e->name, "system") == 0) {
+			pi->system = p + sizeof(*e);
+			pi->system_size = e->size;
 		} else if (strcmp(e->name, "kernel.ver") == 0 && e->size > 1) {
 			pi->kernel_version = (const char *)(p + sizeof(*e));
 		}
@@ -804,9 +1028,8 @@ static void build_nvram_image(uint8_t *image)
 	memcpy(image + 16, &adler, 4);
 }
 
-/* Panic log region (the device tree's "pram"): DRAM outside XNU's window, kept across a reset. */
-#define PANIC_LOG_BASE 0x80100000ULL
-#define PANIC_LOG_SIZE 0x80000u
+/* Panic log region (the device tree's "pram"): DRAM outside XNU's window, kept across a reset.
+ * The address is the board's (board.h); size 0 = no node and no zeroing of unclaimed DRAM. */
 
 /* As xnuloader/loader.c builds it for x6826b, minus what needs UEFI. */
 static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_size,
@@ -832,7 +1055,7 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
 	dt_prop_u32(&w, "#size-cells", 2);
 
 	dt_begin(&w, "chosen");
-	dt_prop_str(&w, "darwin-board", "x6826b");
+	dt_prop_str(&w, "darwin-board", BOARD_DARWIN_BOARD);
 	dt_prop(&w, "random-seed", seed, sizeof(seed));
 	dt_prop_u64(&w, "dram-base", XNU_PHYS_BASE);
 	dt_prop_u64(&w, "dram-size", XNU_MEM_SIZE);
@@ -859,7 +1082,9 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
 	dt_prop_u32(&w, "secure-boot", 1);
 	dt_prop_u32(&w, "production-cert", 1);
 	dt_prop_u32(&w, "development-cert", 0);
+#if PANIC_LOG_SIZE
 	dt_prop_u32(&w, "embedded-panic-log-size", PANIC_LOG_SIZE);
+#endif
 	build_nvram_image(nvram_image);
 	dt_prop_u32(&w, "nvram-bank-size", NVRAM_BANK_SIZE);
 	dt_prop_u32(&w, "nvram-bank-count", 1);
@@ -880,8 +1105,8 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
 		}
 	} else if (rd_size != 0) {
 		uint64_t rd_reg[2] = { rd_pa, rd_size };
-		/* (with the system image on the eMMC the payload stays md1, where stage0 mounts it) */
-		dt_prop(&w, XNU_ROOT_EMMC ? "RAMDisk1" : "RAMDisk", rd_reg, sizeof(rd_reg));
+		/* (as md1 with the root on the flash -- eMMC or UFS -- which is where stage0 mounts it) */
+		dt_prop(&w, (XNU_ROOT_EMMC || XNU_ROOT_UFS) ? "RAMDisk1" : "RAMDisk", rd_reg, sizeof(rd_reg));
 	}
 	dt_end(&w);
 	dt_end(&w);
@@ -900,11 +1125,13 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
 	dt_begin(&w, "options");
 	dt_end(&w);
 
+#if PANIC_LOG_SIZE
 	uint64_t pram_reg[2] = { PANIC_LOG_BASE, PANIC_LOG_SIZE };
 	memset((void *)PANIC_LOG_BASE, 0, PANIC_LOG_SIZE);
 	dt_begin(&w, "pram");
 	dt_prop(&w, "reg", pram_reg, sizeof(pram_reg));
 	dt_end(&w);
+#endif
 
 	dt_begin(&w, "cpus");
 	for (int i = 0; i < XNU_CORES; i++) {
@@ -965,7 +1192,7 @@ static void __attribute__((noreturn)) reset_board(void)
 	wdt_reset();
 }
 
-#if TOUCH_PROBE
+#if TOUCH_PROBE && BOARD_TOUCH_TCM
 static void touch_hand_back(void);
 #endif
 
@@ -981,7 +1208,7 @@ static void __attribute__((noreturn)) chain_android(void)
 		dbg_delay_ms(3000);
 		reset_board();
 	}
-#if TOUCH_PROBE
+#if TOUCH_PROBE && BOARD_TOUCH_TCM
 	touch_hand_back();
 #endif
 	out("starting Android\n");
@@ -1020,6 +1247,7 @@ struct span {
 	uint64_t n;
 };
 
+#if RAMOOPS_CONSOLE
 /* Append spans (in order) to the ramoops console: all of it if it fits, else its start and
  * as much of its end as there is room for. */
 static void save_log(const struct span *sp, int nsp)
@@ -1052,6 +1280,44 @@ static void save_log(const struct span *sp, int nsp)
 	plog_putc('\n');
 	fbc.base = fb;
 }
+#else
+/*
+ * No pstore zone on this board (yet): the screen is the only place for the log. Show the last
+ * `lines` lines of the spans, as show_log_tail() would have shown from ramoops.
+ */
+#define SAVE_LOG_LINES 40
+static void save_log(const struct span *sp, int nsp)
+{
+	uint64_t total = 0, from = 0, at = 0;
+	uint32_t lines = 0;
+
+	if (!fbc.base) {
+		return;
+	}
+	for (int i = 0; i < nsp; i++) {
+		total += sp[i].n;
+	}
+	from = total;
+	for (int i = nsp - 1; i >= 0 && lines < SAVE_LOG_LINES; i--) {
+		for (uint64_t k = sp[i].n; k > 0 && lines < SAVE_LOG_LINES; k--) {
+			if (sp[i].p[k - 1] == '\n') {
+				lines++;
+			}
+			from--;
+		}
+	}
+	fbc.x = 0;
+	fbc.scale = 1;
+	for (int i = 0; i < nsp; i++) {
+		for (uint64_t k = 0; k < sp[i].n; k++, at++) {
+			if (at >= from) {
+				dbg_putc(sp[i].p[k] ? sp[i].p[k] : ' ');
+			}
+		}
+	}
+	dbg_putc('\n');
+}
+#endif
 
 /*
  * The kernel's lines for the host (kern.redwood.host_keep, bsd/dev/redwood_mali.c) into ramoops' pmsg
@@ -1060,6 +1326,7 @@ static void save_log(const struct span *sp, int nsp)
  */
 static void save_host_keep(const struct xnu_syms *s)
 {
+#if RAMOOPS_PMSG
 	static const char head[] = "=== kept for the host by the kernel: ";
 	volatile struct ramoops_hdr *h = (volatile struct ramoops_hdr *)RAMOOPS_PMSG;
 	volatile char *d = (volatile char *)(RAMOOPS_PMSG + sizeof(struct ramoops_hdr));
@@ -1107,11 +1374,15 @@ static void save_host_keep(const struct xnu_syms *s)
 	out(" bytes into pmsg, ");
 	out_dec(dropped);
 	out(" lines dropped\n");
+#else
+	(void)s;
+#endif
 }
 
 /* The last lines of what is in ramoops, on the lower part of the screen. */
 static void show_log_tail(uint32_t lines)
 {
+#if RAMOOPS_CONSOLE
 	uint32_t size = PLOG_HDR->size, start = PLOG_HDR->start, n = 0;
 	uint32_t top = PANEL_H - (lines + 1) * 16;
 	uint64_t i;
@@ -1130,6 +1401,9 @@ static void show_log_tail(uint32_t lines)
 	for (; i < size; i++) {
 		fbcon_putc(PLOG_DATA[i]);
 	}
+#else
+	(void)lines;    /* save_log() has already put the tail on the screen */
+#endif
 }
 
 /*
@@ -1432,6 +1706,8 @@ static void read_screen(void)
  * XNU is back (start.S xnu_return_stub): MMU off, our vectors, our stack. Its log was
  * linearized and written back to RAM by XNU. Save it, show its end, then reset into Android.
  */
+static void plog_flush(void);
+
 void xnu_returned(uint64_t log_pa, uint64_t len, uint64_t reason, uint64_t code, uint64_t elr, uint64_t far)
 {
 	struct span sp = { (const volatile char *)log_pa, len };
@@ -1481,12 +1757,27 @@ void xnu_returned(uint64_t log_pa, uint64_t len, uint64_t reason, uint64_t code,
 	if (len > 4 * 1024 * 1024) {
 		sp.n = 0;
 	}
+	plog_reset();          /* replace the watcher's last periodic snapshot, not append to it */
 	save_log(&sp, 1);
+	plog_flush();
 	dbg_puts("=== end of XNU log ===\n");
 	save_host_keep(&xsyms);
 	show_log_tail(40);
+#if XNU_RETURN_HOLD
+	/*
+	 * Keep the log on the screen and in ramoops. A reset would run the loader again, and its
+	 * plog_reset() would drop the log just saved; the host reads it after a manual reset to
+	 * fastboot (slot a). Test builds only: production returns to Android.
+	 */
+	out("=== holding: the log is in ramoops; reset to fastboot and boot slot a ===\n");
+	plog_flush();
+	for (;;) {
+		__asm__ volatile("wfe");
+	}
+#else
 	dbg_delay_ms(20000);
 	reset_board();
+#endif
 }
 
 /*
@@ -1539,13 +1830,13 @@ static void rescue_state(void)
 	dbg_puts("\n--- end of message buffer ---\n");
 }
 
-/* The watchdog cut XNU short: its log is still in DRAM, at the addresses of its symbols. */
+/* The previous XNU never came back: its log is still in DRAM, at the addresses of its symbols. */
 static void rescue_log(void)
 {
 	struct payload_info pi;
 	struct xnu_syms s;
 
-	out("\n=== mtkloader: XNU ran until the watchdog reset ===\n");
+	out("\n=== mtkloader: rescuing the XNU log left in DRAM ===\n");
 	if (!parse_payload(&pi)) {
 		out("no XNU payload\n");
 		return;
@@ -1590,6 +1881,7 @@ static void rescue_log(void)
 	dbg_puts("=== XNU log (from DRAM; a few bits may have flipped in the reset) ===\n");
 	save_log(sp, n);
 	dbg_puts("=== end of XNU log ===\n");
+	plog_flush();
 	save_host_keep(&s);
 	show_log_tail(40);
 }
@@ -1738,8 +2030,63 @@ static volatile uint64_t watcher_started __attribute__((aligned(64)));
 
 static void plog_flush(void)
 {
+#if RAMOOPS_CONSOLE
 	dcache_clean_range(RAMOOPS_CONSOLE, RAMOOPS_CONSOLE_SIZE);
+#endif
+#if MARKER_PA
 	dcache_clean_range(MARKER_PA, 192);
+#endif
+}
+
+/*
+ * The log of the kernel that was started (xsyms, filled by run_xnu before the watcher starts), as
+ * spans over its static loader_log: a 256 KB head, then a 1 MB ring (osfmk/arm64/loader_return.c).
+ * 0 when the symbols are not there.
+ */
+static int kernel_log_spans(struct span *sp)
+{
+	const uint64_t head_sz = 256 * 1024, ring_sz = 1024 * 1024;
+
+	if (!xsyms.log || !xsyms.log_len || !xsyms.log_ring_at || !xsyms.log_wrapped) {
+		return 0;
+	}
+	const volatile char *log = (const volatile char *)kva_to_pa(xsyms.log);
+	uint32_t len = rd32(kva_to_pa(xsyms.log_len));
+	uint32_t ring_at = rd32(kva_to_pa(xsyms.log_ring_at));
+	uint8_t wrapped = *(const volatile uint8_t *)kva_to_pa(xsyms.log_wrapped);
+	int n = 0;
+
+	if (len > head_sz + ring_sz) {
+		len = head_sz + ring_sz;
+	}
+	if (ring_at > ring_sz) {
+		ring_at = 0;
+	}
+	if (!wrapped) {
+		sp[n++] = (struct span){ log, len };
+	} else {
+		sp[n++] = (struct span){ log, head_sz };
+		sp[n++] = (struct span){ log + head_sz + ring_at, ring_sz - ring_at };
+		sp[n++] = (struct span){ log + head_sz, ring_at };
+	}
+	return n;
+}
+
+/*
+ * A fresh snapshot into ramoops: the zone holds this run's log and nothing older, so every
+ * snapshot replaces the one before. The watcher runs with its caches on; clean before a reset.
+ */
+static void snapshot_log(void)
+{
+	struct span sp[3];
+	int n = kernel_log_spans(sp);
+
+	if (!n) {
+		return;
+	}
+	plog_reset();
+	save_log(sp, n);
+	plog_flush();
 }
 
 /*
@@ -1762,13 +2109,19 @@ void watcher_main(void)
 	watcher_started = 1;
 	dcache_clean_range((uint64_t)&watcher_started, 8);
 
-	uint64_t end = dbg_ticks() + dbg_freq() * XNU_WATCH_SECONDS;
-	while (dbg_ticks() < end) {
+	/* With no timeout the watcher lives as long as XNU does: only the periodic snapshots run. */
+	uint64_t end = XNU_WATCH_SECONDS ? dbg_ticks() + dbg_freq() * XNU_WATCH_SECONDS : 0;
+	uint64_t next_save = dbg_ticks() + dbg_freq() * XNU_LOG_SAVE_SECONDS;
+	while (!XNU_WATCH_SECONDS || dbg_ticks() < end) {
 		dcache_clean_range((uint64_t)&xnu_back, 8);
 		if (xnu_back) {
 			for (;;) {
 				__asm__ volatile("wfe");
 			}
+		}
+		if (XNU_LOG_SAVE_SECONDS && dbg_ticks() >= next_save) {
+			snapshot_log();
+			next_save = dbg_ticks() + dbg_freq() * XNU_LOG_SAVE_SECONDS;
 		}
 		dbg_delay_ms(100);
 	}
@@ -1903,12 +2256,8 @@ void watcher_main(void)
 		}
 		dbg_puts("\n--- end of message buffer ---\n");
 	}
-	if (xsyms.log && xsyms.log_len) {
-		uint32_t len = rd32(kva_to_pa(xsyms.log_len));
-		struct span sp = { (const volatile char *)kva_to_pa(xsyms.log), len > 256 * 1024 ? 256 * 1024 : len };
-		dbg_puts("--- loader_log (head) ---\n");
-		save_log(&sp, 1);
-	}
+	dbg_puts("--- loader_log snapshot ---\n");
+	snapshot_log();
 	save_host_keep(&xsyms);
 	dbg_puts("=== end of watcher snapshot ===\n");
 	plog_flush();
@@ -1918,7 +2267,7 @@ void watcher_main(void)
 
 static void watcher_start(void)
 {
-	if (!XNU_WATCH_SECONDS) {
+	if (!XNU_WATCH_SECONDS && !XNU_LOG_SAVE_SECONDS) {
 		return;
 	}
 	watcher_started = 0;
@@ -1968,6 +2317,7 @@ static uint32_t cpu_mhz(void)
 
 /* ---- the touch screen, before the kernel wants it ---- */
 
+#if BOARD_TOUCH_TCM
 /*
  * Room for the firmware and the fourteen header bytes in front of it: plain DRAM that nothing
  * else wants. The loader's image ends before 0x400c0000, XNU's log ring sits at 0x47b1c9c0 and
@@ -2086,8 +2436,14 @@ static uint8_t touch_bring_up(void)
 	return 0;
 }
 
+#else
+/* No TCM touch controller on this board: the probe and its firmware are not part of it. */
+static void touch_bring_up(void) {}
+#endif /* BOARD_TOUCH_TCM */
+
 /* ---- the big cores' clock ---- */
 
+#if BOARD_BIG_CORES_CLOCK
 /*
  * LK leaves the big cluster (Cortex-A75) at 1087 MHz with its rail at 800 mV. MediaTek's own table
  * for this chip (cpufreq_v1, mach/mt6768, "OPP table B") runs it at 1176 MHz at that very voltage,
@@ -2119,11 +2475,28 @@ static void big_cores_clock(void)
 	out_dec((uint32_t)(((26ull * (rd32(APMIXED_BASE + ARMPLL_CON1) & 0x3fffffu)) >> 14) >> post));
 	out(" MHz at the same 800 mV\n");
 }
+#else
+/* This board's OPP table is not the MT6768's: leave the clocks LK set. */
+static void big_cores_clock(void) {}
+#endif
 
 static void __attribute__((noreturn)) run_xnu(void)
 {
 	struct payload_info pi;
 	struct xnu_syms s;
+
+	/*
+	 * A board that has not chosen XNU's physical window (BOARD_XNU_MEM_SIZE 0) gets a refusal,
+	 * not memory that may belong to the modem, the TEE or nobody. devices/rosemary/loader.h
+	 * says what is missing.
+	 */
+	if (XNU_MEM_SIZE == 0) {
+		out("ERROR: XNU's memory window is not set for " BOARD_NAME ".\n");
+		out("       BOARD_XNU_MEM_SIZE is 0; take the memory node and the reserved-memory\n");
+		out("       regions from the stock DTB, then set it in the device's loader.h.\n");
+		dbg_delay_ms(5000);
+		chain_android();
+	}
 
 	if (!parse_payload(&pi)) {
 		out("ERROR: no XNU payload in this image\n");
@@ -2279,7 +2652,26 @@ static void __attribute__((noreturn)) run_xnu(void)
 		memcpy((void *)rd_pa, pi.ramdisk, pi.ramdisk_size);
 	}
 	/* and the big one off the flash, if it is there (with XNU_ROOT_EMMC the kernel reads it itself) */
-	uint64_t sys_size = XNU_ROOT_EMMC ? 0 : load_system_image();
+	uint64_t sys_size = 0;
+	if (!XNU_ROOT_EMMC) {
+		if (pi.system_size) {
+			/*
+			 * The payload carries a system image of its own ("system", mkpayload.py): a RAM
+			 * boot on a board whose flash has no "xnusys" partition yet. Small images only --
+			 * the whole window is XNU_MEM_SIZE -- but the root the kernel mounts is a real APFS
+			 * container, with stage0 as /sbin/launchd, exactly as the flash boot's is.
+			 */
+			sys_size = pi.system_size;
+			memcpy((void *)SYSTEM_PA, pi.system, sys_size);
+			out("system image from the payload: ");
+			out_dec((sys_size + 1023) / 1024);
+			out(" KB at ");
+			out_hex(SYSTEM_PA);
+			out("\n");
+		} else {
+			sys_size = load_system_image();
+		}
+	}
 	uint64_t sys_pa = sys_size ? SYSTEM_PA : 0;
 	uint64_t sys_span = (sys_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
 
@@ -2342,19 +2734,18 @@ static void __attribute__((noreturn)) run_xnu(void)
 	out("+");
 	out_hex(XNU_MEM_SIZE);
 	out("\n");
+#if !SKIP_DISPLAY
 	display_alpha_off();
+#endif
 
 	if (XNU_WDT_SECONDS) {
 		uint32_t t = XNU_WDT_SECONDS > 31 ? 31 : XNU_WDT_SECONDS;
-		marker_set(MARK_RUNNING);
 		wr32(TOPRGU_LENGTH, ((t * 32768u / 512u) << 5) | 0x8u);
 		wr32(TOPRGU_RESTART, TOPRGU_RESTART_KEY);
 		wr32(TOPRGU_MODE, TOPRGU_MODE_KEY | 0x1u);
 		out("watchdog: back to Android in ");
 		out_dec(t);
 		out(" s\n");
-	} else {
-		marker_set(0);
 	}
 	/* The timers XNU will use: a virtual counter offset by EL2 (MediaTek's GenieZone) would
 	 * leave its deadlines forever in the future, and the kernel idle with nothing to wake it. */
@@ -2414,7 +2805,23 @@ static void __attribute__((noreturn)) run_xnu(void)
 		__asm__ volatile("dc cvac, %0" : : "r"(at));
 	}
 	__asm__ volatile("dsb sy");
+	/*
+	 * The log lives in XNU's BSS, and DRAM keeps its bytes across a reset: a hang from an
+	 * earlier run could leave a length and characters this run never wrote, and the next
+	 * boot's rescue would show them as if they were this run's. Zero the state, then make
+	 * the marker the last write before the kernel, so that RUNNING means the jump happened.
+	 */
+	if (s.log_len) {
+		wr32(kva_to_pa(s.log_len), 0);
+	}
+	if (s.log_ring_at) {
+		wr32(kva_to_pa(s.log_ring_at), 0);
+	}
+	if (s.log_wrapped) {
+		*(volatile uint8_t *)kva_to_pa(s.log_wrapped) = 0;
+	}
 	out("Jumping to XNU...\n");
+	marker_set(MARK_RUNNING);
 	jump_to_kernel(kva_to_pa(entry_va), ba_pa);
 	__builtin_unreachable();
 }
@@ -2613,7 +3020,7 @@ static void msdc_self_test(void)
 #endif /* MSDC_TEST */
 
 
-#if TOUCH_PROBE
+#if TOUCH_PROBE && BOARD_TOUCH_TCM
 /*
  * Room for the firmware and the fourteen header bytes in front of it: plain DRAM that nothing
  * else keeps. The loader's image ends before 0x400c0000, XNU's log ring sits at 0x47b1c9c0 and
@@ -2980,7 +3387,7 @@ static void touch_hand_back(void)
 	__asm__ volatile("dsb sy");
 	tcm_reset();
 }
-#endif /* TOUCH_PROBE */
+#endif /* TOUCH_PROBE && BOARD_TOUCH_TCM */
 
 /* ---- choosing what to boot ---- */
 
@@ -2998,6 +3405,7 @@ static const char boot_xnu_flag[] = "DARWIN-REDWOOD:BOOT-XNU";
  */
 static int pmsg_take(const char *flag, uint32_t n)
 {
+#if RAMOOPS_PMSG
 	volatile struct ramoops_hdr *h = (volatile struct ramoops_hdr *)RAMOOPS_PMSG;
 	volatile char *d = (volatile char *)(RAMOOPS_PMSG + sizeof(struct ramoops_hdr));
 	uint32_t cap = RAMOOPS_PMSG_SIZE - sizeof(struct ramoops_hdr);
@@ -3019,6 +3427,12 @@ static int pmsg_take(const char *flag, uint32_t n)
 		}
 	}
 	return found;
+#else
+	/* No pmsg zone: nothing to take a request from. MENU_DEFAULT_XNU decides. */
+	(void)flag;
+	(void)n;
+	return 0;
+#endif
 }
 
 static int xnu_requested(void)
@@ -3049,11 +3463,16 @@ static int boot_choice(void)
 }
 
 #if GPU_PROBE
+#if BOARD_MT6785
+#include "mtkmali6785.h"
+#else
 #include "mtkpwrap.h"
 #include "mtkmali.h"
+#endif
 
 static const char gpu_probe_flag[] = "DARWIN-REDWOOD:GPU-PROBE";
 
+#if !BOARD_MT6785
 static void say_mv(const char *name, int on, uint16_t selector)
 {
 	out(name);
@@ -3061,14 +3480,214 @@ static void say_mv(const char *name, int on, uint16_t selector)
 	out_dec(mt6358_millivolts(selector));
 	out(" mV");
 }
+#endif /* !BOARD_MT6785 */
+
+#if BOARD_MT6785
+/*
+ * Wake the GPU and ask it what it is. The PMIC's two GPU rails (VGPU, VSRAM_GPU) are left as the
+ * preloader set them: on this SoC they are the MT6359's, not the MT6358 this loader reads for the
+ * other board, and the vendor's own kernel finds them on. Whatever this switches on it switches
+ * off again, and it puts mfg_sel back, so Android after it finds the GPU as it was.
+ */
+static void
+gpu_probe_6785(void)
+{
+	uint32_t status, status2, clk_cfg3;
+	int up = 0, stage = 0;
+
+	status = rd32(SPM_BASE + SPM_PWR_STATUS);
+	status2 = rd32(SPM_BASE + SPM_PWR_STATUS_2ND);
+	clk_cfg3 = rd32(TOPCKGEN_BASE + CLK_CFG_3);
+	out("SPM power status ");
+	out_hex(status);
+	out(" / ");
+	out_hex(status2);
+	out(", mfg_sel ");
+	out_hex(clk_cfg3 & 0xffff);
+	out(", bus protection ");
+	out_hex(rd32(INFRACFG_BASE + INFRA_TOPAXI_PROTECTEN_STA1));
+	out("\n");
+	for (int i = 0; i < 6; i++) {
+		if (status & mali_domains[i].status) {
+			out("  ");
+			out(mali_domains[i].name);
+			out(" is on already; leaving the GPU alone\n");
+			return;
+		}
+	}
+
+	/* Put the MFG-only protection requests into a known state first (begonia_mali_probe.c,
+	 * same SoC): LK leaves only part of them asserted. */
+	out("asserting the MFG bus protection\n");
+	wr32(INFRACFG_BASE + INFRA_TOPAXI_PROTECTEN_1_SET, MFG_PROT_STEP1);
+	if (!mali_wait(INFRACFG_BASE + INFRA_TOPAXI_PROTECTEN_1_STA1, MFG_PROT_STEP1, MFG_PROT_STEP1, 20)) {
+		out("  step 1 did not assert; leaving the GPU alone\n");
+		return;
+	}
+	wr32(INFRACFG_BASE + INFRA_TOPAXI_PROTECTEN_SET, MFG_PROT_STEP2);
+	if (!mali_wait(INFRACFG_BASE + INFRA_TOPAXI_PROTECTEN_STA1, MFG_PROT_STEP2, MFG_PROT_STEP2, 20)) {
+		out("  step 2 did not assert; leaving the GPU alone\n");
+		return;
+	}
+
+	out("mfg_sel to clk26m (26 MHz)\n");
+	wr32(TOPCKGEN_BASE + CLK_CFG_3_CLR, MFG_SEL_FIELD | MFG_SEL_PDN);
+	wr32(TOPCKGEN_BASE + CLK_CFG_3_SET, MFG_SEL_CLK26M << MFG_SEL_SHIFT);
+	wr32(TOPCKGEN_BASE + CLK_CFG_UPDATE, MFG_SEL_UPDATE);
+	__asm__ volatile("dsb sy");
+	dbg_delay_us(10);
+	out("  CLK_CFG_3 now ");
+	out_hex(rd32(TOPCKGEN_BASE + CLK_CFG_3));
+	out("\n");
+
+	/* The SPM needs its project key and bus clock before a domain can be switched. */
+	wr32(SPM_BASE + SPM_POWERON_CONFIG, SPM_POWER_ON_KEY);
+	__asm__ volatile("dsb sy");
+
+	for (up = 0; up < 6; up++) {
+		const struct mali_domain *d = &mali_domains[up];
+
+		out("  powering ");
+		out(d->name);
+		out(": ");
+		if (!mali_domain_on(d, &stage)) {
+			out("stalled at step ");
+			out_dec((uint32_t)stage);
+			out(", its control ");
+			out_hex(rd32(SPM_BASE + d->con));
+			out(", status ");
+			out_hex(rd32(SPM_BASE + SPM_PWR_STATUS));
+			out("\n");
+			mali_domain_off(d);             /* whatever half of it did come up */
+			break;
+		}
+		out("on\n");
+		if (up == 1) {
+			out("  opening the bus to the GPU block\n");
+			mali_bus_open();
+		}
+	}
+	if (up < 6) {
+		goto power_off;
+	}
+
+	/* ---- inside the block ---- */
+	out("mfgcfg clock gates ");
+	out_hex(rd32(MFGCFG_BASE + MFG_CG_CON));
+	wr32(MFGCFG_BASE + MFG_CG_CLR, MFG_CG_BG3D);
+	__asm__ volatile("dsb sy");
+	out(" -> ");
+	out_hex(rd32(MFGCFG_BASE + MFG_CG_CON));
+	out("\n");
+
+	{
+		uint32_t id = rd32(MALI_BASE + GPU_ID);
+		uint32_t shaders = rd32(MALI_BASE + GPU_SHADER_PRESENT);
+		uint32_t tiler = rd32(MALI_BASE + GPU_TILER_PRESENT);
+		uint32_t l2 = rd32(MALI_BASE + GPU_L2_PRESENT);
+
+		out("GPU_ID ");
+		out_hex(id);
+		out(": ");
+		out(mali_name(id));
+		out(" r");
+		out_dec((id >> 12) & 0xf);
+		out("p");
+		out_dec((id >> 4) & 0xff);
+		out("\n  L2 features ");
+		out_hex(rd32(MALI_BASE + GPU_L2_FEATURES));
+		out(", tiler ");
+		out_hex(rd32(MALI_BASE + GPU_TILER_FEATURES));
+		out(", memory ");
+		out_hex(rd32(MALI_BASE + GPU_MEM_FEATURES));
+		out(", MMU ");
+		out_hex(rd32(MALI_BASE + GPU_MMU_FEATURES));
+		out("\n  address spaces ");
+		out_hex(rd32(MALI_BASE + GPU_AS_PRESENT));
+		out(", job slots ");
+		out_hex(rd32(MALI_BASE + GPU_JS_PRESENT));
+		out(", threads ");
+		out_dec(rd32(MALI_BASE + GPU_THREAD_MAX));
+		out("\n  shader cores ");
+		out_hex(shaders);
+		out(", tiler ");
+		out_hex(tiler);
+		out(", L2 ");
+		out_hex(l2);
+		out("\n");
+
+		/* A soft reset: what any driver does first, and the GPU answers it with an interrupt bit. */
+		wr32(MALI_BASE + GPU_INT_MASK, 0);
+		wr32(MALI_BASE + GPU_INT_CLEAR, 0xffffffffu);
+		wr32(MALI_BASE + GPU_CMD, GPU_CMD_SOFT_RESET);
+		out("soft reset: ");
+		out(mali_wait(MALI_BASE + GPU_INT_RAWSTAT, GPU_IRQ_RESET_COMPLETED, GPU_IRQ_RESET_COMPLETED, 100) ?
+		    "done\n" : "NO ANSWER\n");
+		wr32(MALI_BASE + GPU_INT_CLEAR, 0xffffffffu);
+
+		/* Its parts, each asked to power up and watched until it says it is ready. */
+		out("L2 power: ");
+		wr32(MALI_BASE + GPU_L2_PWRON, l2);
+		out(mali_wait(MALI_BASE + GPU_L2_READY, l2, l2, 50) ? "ready" : "NOT READY");
+		out(", tiler: ");
+		wr32(MALI_BASE + GPU_TILER_PWRON, tiler);
+		out(mali_wait(MALI_BASE + GPU_TILER_READY, tiler, tiler, 50) ? "ready" : "NOT READY");
+		out(", shader cores: ");
+		wr32(MALI_BASE + GPU_SHADER_PWRON, shaders);
+		out(mali_wait(MALI_BASE + GPU_SHADER_READY, shaders, shaders, 50) ? "ready" : "NOT READY");
+		out(" (");
+		out_hex(rd32(MALI_BASE + GPU_SHADER_READY));
+		out(")\n");
+
+		/* And back down, inside out. */
+		wr32(MALI_BASE + GPU_SHADER_PWROFF, shaders);
+		mali_wait(MALI_BASE + GPU_SHADER_READY, shaders, 0, 50);
+		wr32(MALI_BASE + GPU_TILER_PWROFF, tiler);
+		mali_wait(MALI_BASE + GPU_TILER_READY, tiler, 0, 50);
+		wr32(MALI_BASE + GPU_L2_PWROFF, l2);
+		mali_wait(MALI_BASE + GPU_L2_READY, l2, 0, 50);
+	}
+	wr32(MFGCFG_BASE + MFG_CG_SET, MFG_CG_BG3D);
+	__asm__ volatile("dsb sy");
+
+power_off:
+	/* Everything that came up goes down again, the cores first and the bridge last. */
+	while (up-- > 0) {
+		const struct mali_domain *d = &mali_domains[up];
+
+		if (up == 1 && !mali_bus_close()) {
+			out("  the bus protection did not close; leaving MFG up\n");
+			break;
+		}
+		out("  powering ");
+		out(d->name);
+		out(mali_domain_off(d) ? " off\n" : " off: NO ANSWER\n");
+	}
+	/* Put mfg_sel back: parent first, then the gate bit, then latch it. */
+	wr32(TOPCKGEN_BASE + CLK_CFG_3_CLR, MFG_SEL_FIELD);
+	wr32(TOPCKGEN_BASE + CLK_CFG_3_SET, clk_cfg3 & MFG_SEL_FIELD);
+	if (clk_cfg3 & MFG_SEL_PDN) {
+		wr32(TOPCKGEN_BASE + CLK_CFG_3_SET, MFG_SEL_PDN);
+	} else {
+		wr32(TOPCKGEN_BASE + CLK_CFG_3_CLR, MFG_SEL_PDN);
+	}
+	wr32(TOPCKGEN_BASE + CLK_CFG_UPDATE, MFG_SEL_UPDATE);
+	__asm__ volatile("dsb sy");
+	out("GPU probe done\n");
+}
+#endif /* BOARD_MT6785 */
 
 /*
  * Wake the GPU and ask it what it is. Each step names what it is about to touch before touching
  * it, so if one hangs the panel keeps its last line; and whatever this switches on it switches
  * off again before Android runs, which expects the GPU as the preloader left it.
  */
-static void gpu_probe(void)
+static void
+gpu_probe(void)
 {
+#if BOARD_MT6785
+	gpu_probe_6785();
+#else
 	uint16_t hwcid = 0, vgpu_con = 0, vgpu_dbg = 0, vgpu_sel = 0, vsram_con = 0, vsram_dbg = 0, vsram_sel = 0;
 	int we_lit_vgpu = 0, we_lit_vsram = 0, up = 0, stage = 0;
 	uint32_t status, status2, clk_cfg1;
@@ -3383,30 +4002,271 @@ rails_off:
 		pwrap_write(MT6358_LDO_VSRAM_GPU_CON0, vsram_con & ~1u);
 	}
 	out("GPU probe done\n");
+#endif /* !BOARD_MT6785 */
 }
 #endif /* GPU_PROBE */
 
+#if LOADER_STAGEBANDS
+/*
+ * Written straight to the LK framebuffer's physical address: no MMU, no display_find(), no
+ * fbcon. Stage 0 is the first store this program makes, so a coloured band on the panel is
+ * proof that LK entered it at all -- the one thing pstore and the menu could not tell apart.
+ */
+static void band_raw(uint32_t stage, uint32_t color)
+{
+	volatile uint32_t *fb = (volatile uint32_t *)BOARD_LK_FB_BASE;
+	uint32_t pitch_words = BOARD_LK_FB_PITCH / 4;
+	uint32_t rows = BOARD_PANEL_H / 8;
+	uint32_t y0 = stage * rows;
+
+	for (uint32_t y = 0; y < rows; y++) {
+		for (uint32_t x = 0; x < BOARD_PANEL_W; x++) {
+			fb[(y0 + y) * pitch_words + x] = color;
+		}
+	}
+}
+
+/* Volatile so the compiler cannot delete the rest of the loader: this build stops after the
+ * bands, but its size and layout stay those of the normal loader that is known to run. */
+static volatile int stagebands_halt = 1;
+#endif
+
 void mtkloader_main(uint64_t dtb)
 {
-	uint32_t mark = marker_get();
+#if OVL_DUMP
+	plog_reset();
+	dbg_puts("D0 entered\n");
+	plog_flush();
+	dbg_puts("D1 SRC_CON ");
+	dbg_hex(rd32(OVL0_BASE + OVL_SRC_CON), 8);
+	dbg_puts("\n");
+	plog_flush();
+	dbg_puts("D2 L0_CON ");
+	dbg_hex(rd32(OVL0_BASE + OVL_L0_CON), 8);
+	dbg_puts(" ADDR ");
+	dbg_hex(rd32(OVL0_BASE + OVL_L0_ADDR), 8);
+	dbg_puts(" PITCH ");
+	dbg_hex(rd32(OVL0_BASE + OVL_L0_PITCH), 8);
+	dbg_puts("\n");
+	plog_flush();
+	dbg_puts("D3 L1_CON ");
+	dbg_hex(rd32(OVL0_BASE + OVL_L1_CON), 8);
+	dbg_puts(" ADDR ");
+	dbg_hex(rd32(OVL0_BASE + OVL_L1_ADDR), 8);
+	dbg_puts("\n");
+	plog_flush();
+	lk_dtb = dtb;
+	chain_android();
+#endif
+#if LOADER_PAINT
+	{
+		volatile uint32_t *fb = (volatile uint32_t *)LK_FB_BASE;
+		uint32_t words = LK_FB_PITCH / 4;
 
+		for (uint32_t y = 0; y < PANEL_H; y++) {
+			for (uint32_t x = 0; x < PANEL_W; x++) {
+				fb[(uint64_t)y * words + x] = 0xff00ff00u;
+			}
+		}
+		plog_reset();
+		dbg_puts("== paint: full screen green at ");
+		dbg_hex(LK_FB_BASE, 16);
+		dbg_puts(" ==\n");
+		plog_flush();
+		for (;;) {
+			__asm__ volatile("wfe");
+		}
+	}
+#endif
+#if LOADER_TRACE
+	plog_reset();
+	dbg_puts("T0 entered\n");
+	plog_flush();
+	dbg_puts("T1 marker ");
+	dbg_hex(marker_get(), 8);
+	dbg_puts("\n");
+	plog_flush();
 	wdt_disable();
+	dbg_puts("T2 wdt returned\n");
+	plog_flush();
 	lk_dtb = dtb;
 	display_find();
+	dbg_puts("T3 display returned, base ");
+	dbg_hex(fb_base, 16);
+	dbg_puts(" pitch ");
+	dbg_hex(fb_pitch, 8);
+	dbg_puts("\n");
+	plog_flush();
 	fbcon_init(fb_base, fb_pitch, 0, 1);
+	dbg_puts("T4 fbcon returned\n");
+	plog_flush();
+	for (;;) {
+		__asm__ volatile("wfe");
+	}
+#endif
+#if RESCUE_LOG_FIRST
+	wdt_disable();
+	rescue_log();
+	chain_android();
+#endif
+#if MARKER_ZERO
+	marker_set(0);
+	plog_flush();
+	for (;;) {
+		__asm__ volatile("wfe");
+	}
+#endif
+#if MARKER_ZERO_ONCE
+	marker_set(0);
+	plog_flush();
+#endif
+#if MARKER_CLEAR_FIRST
+	if (marker_get() == MARK_DONE) {
+		marker_set(0);
+		plog_flush();
+	}
+#endif
+#if LOADER_FLUSHTAG
+	plog_reset();
+	dbg_puts("== flushtag: entered, marker ");
+	dbg_hex(marker_get(), 8);
+	dbg_puts(" ticks ");
+	dbg_hex(dbg_ticks(), 16);
+	dbg_puts(" ==\n");
+	plog_flush();
+	wdt_disable();
+	for (;;) {
+		__asm__ volatile("wfe");
+	}
+#endif
+#if LOADER_STAGEBANDS
+	band_raw(0, 0xffff0000u);       /* red: mtkloader_main was entered */
+	plog_reset();
+	dbg_puts("== stage bands: entered mtkloader_main ==\n");
+#endif
+#if LOADER_ENTRYTAG
+	plog_reset();
+	dbg_puts("== entrytag: mtkloader_main entered ==\n");
+#endif
+	uint32_t mark = marker_get();
+#if LOADER_ENTRYTAG
+	dbg_puts("== entrytag: marker_get returned ==\n");
+#endif
+#if LOADER_STAGEBANDS
+	band_raw(1, 0xff00ff00u);       /* green: the bprz word was read without hanging */
+	dbg_puts("stage bands: marker_get() returned\n");
+#endif
+	wdt_disable();
+#if LOADER_ENTRYTAG
+	dbg_puts("== entrytag: wdt_disable returned ==\n");
+#endif
+#if LOADER_STAGEBANDS
+	band_raw(2, 0xff0000ffu);       /* blue: TOPRGU writes returned */
+	dbg_puts("stage bands: wdt_disable() returned\n");
+#endif
+	lk_dtb = dtb;
+
+#if MARKER_CLEAR
+	/*
+	 * One-off recovery: a previous run left MARK_RUNNING behind, and rescue_log() now dies on
+	 * the stale page tables / message buffer it reads. Consume the marker and go back to
+	 * Android; the next boot of a normal image starts clean.
+	 */
+	dbg_puts("== mtkloader: clearing the marker ==\n");
+	marker_set(0);
+	chain_android();
+#endif
+
+#if LOADER_STAGEBANDS
+	display_find();
+	band_raw(3, 0xffffff00u);       /* yellow: OVL0 was read, fb_base/pitch found */
+	fbcon_init(fb_base, fb_pitch, 0, 1);
+	band_raw(4, 0xffff00ffu);       /* magenta: text console ready */
+	dbg_puts("stage bands: display_find() and fbcon_init() returned\n");
+	if (stagebands_halt) {
+		for (;;) {
+			__asm__ volatile("wfe");
+		}
+	}
+#endif
+
+#if LOADER_SELFTEST
+	/*
+	 * One flash answers three questions with the panel and with Android's pstore: does LK
+	 * start this program from the slot it booted; does DRAM keep the marker across a manual
+	 * reset; and is /sys/fs/pstore/console-ramoops a live view of the zone? It writes a crumb,
+	 * paints a colour only this build uses (green: first entry, blue: the marker was there),
+	 * and never starts XNU. Built with -DLOADER_SELFTEST=1; the normal build has none of it,
+	 * so the one below is the first write and proves the program ran at all.
+	 */
+	plog_reset();
+	dbg_puts("== mtkloader selftest: entered ==\n");
+#endif
+
+#if !SKIP_DISPLAY
+	display_find();
+	fbcon_init(fb_base, fb_pitch, 0, 1);
+#else
+	/* No MMIO, but XNU still gets LK's framebuffer: its own display driver brings the panel up. */
+	fb_base = LK_FB_BASE;
+	fb_pitch = LK_FB_PITCH;
+#endif
+
+#if LOADER_ENTRYTAG
+	dbg_puts("== entrytag: display ready ==\n");
+#endif
+
+#if LOADER_SELFTEST
+	{
+		uint32_t prev = mark;
+
+		dbg_puts("marker pa ");
+		dbg_hex(MARKER_PA, 10);
+		dbg_puts(" at entry ");
+		dbg_hex(prev, 8);
+		dbg_puts(prev == MARK_RUNNING ? " (kept across the reset)\n" : " (not set)\n");
+		marker_set(MARK_RUNNING);
+		fb_rect(0, 0, PANEL_W, PANEL_H,
+		        prev == MARK_RUNNING ? 0xff0000ffu : 0xff00ff00u);
+		out(prev == MARK_RUNNING ? "selftest: the marker survived (blue)\n"
+		    : "selftest: first entry, marker written (green)\n");
+		for (;;) {
+			__asm__ volatile("wfe");
+		}
+	}
+#endif
+
+#if RESCUE_LOG_NOW
+	/*
+	 * One-off: the XNU of the previous run is dead in DRAM (its own timer never fired,
+	 * so nothing was saved). Read its static loader_log through the symbols of the same
+	 * payload, put it into ramoops, then go back to Android.
+	 */
+	out("== mtkloader: forced rescue of the XNU log left in DRAM ==\n");
+	rescue_log();
+	dbg_delay_ms(5000);
+	chain_android();
+#endif
 
 	if (mark == MARK_DONE) {
-		/* XNU's log was saved when it came back; leave ramoops as it is. */
+		/* XNU's log was saved when it came back; leave ramoops as it is. Consume the word:
+		 * otherwise every later boot -- a new test image, say -- would chain Android again
+		 * instead of running. */
+		marker_set(0);
 		chain_android();
 	}
 	if (mark == MARK_RUNNING) {
+		/* XNU never came back. rescue_log() reads its static log through the same payload's
+		 * symbols; clear the marker only after that returns, so a crash in the rescue leaves
+		 * it set and the next boot tries again. */
 		rescue_log();
+		marker_set(0);
 		dbg_delay_ms(5000);
 		chain_android();
 	}
 
 	plog_reset();
-#if TOUCH_PROBE
+#if TOUCH_PROBE && BOARD_TOUCH_TCM
 	fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
 	fbc.x = 0;
 	fbc.y = fbc.top = 0;
@@ -3443,7 +4303,7 @@ void mtkloader_main(uint64_t dtb)
 	fbc.x = 0;
 	fbc.y = fbc.top = 0;
 	fbc.fg = 0xff40ff40u;
-	out("== mtkloader: Darwin/XNU on X6826B (MT6768) ==\n");
+	out("== mtkloader: Darwin/XNU on " BOARD_NAME " ==\n");
 	fbc.fg = 0xffffffffu;
 	out("LK dtb ");
 	out_hex(dtb);

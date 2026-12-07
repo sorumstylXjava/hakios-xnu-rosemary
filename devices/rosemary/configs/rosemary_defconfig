@@ -1,0 +1,6 @@
+# HakiOS defconfig for the Redmi Note 10S (Xiaomi `rosemary`, MediaTek MT6785):
+# the common kernel configuration, the MT6785 SoC layer, and this device's own configuration.
+
+#include common_defconfig
+#include mt6785.config
+#include rosemary.config

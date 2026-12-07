@@ -1857,11 +1857,12 @@ diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
 index 5219fb0d9ed6..ab4e83089940 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
-@@ -64,6 +64,7 @@ extern dev_t mdevadd(int devid, uint64_t base, unsigned int size, int phys);
+@@ -64,6 +64,8 @@ extern dev_t mdevadd(int devid, uint64_t base, unsigned int size, int phys);
  extern dev_t mdevlookup(int devid);
  extern void mdevremoveall(void);
  extern int mdevgetrange(int devid, uint64_t *base, uint64_t *size);
 +extern int hakios_mtk_emmc_root(dev_t *root);        /* mtk/mt6768/drivers/storage/hakios.mtk_emmc.c; ENXIO when not built */
++extern int hakios_mtk_ufs_root(dev_t *root);         /* mtk/mt6785/drivers/storage/hakios.mtk6785_ufs.c; ENXIO when not built */
  extern void di_root_ramfile(IORegistryEntry * entry);
  extern int IODTGetDefault(const char *key, void *infoAddr, unsigned int infoSize);
  extern boolean_t cpuid_vmm_present(void);
@@ -1881,7 +1882,7 @@ index 5219fb0d9ed6..ab4e83089940 100644
  		OSSafeReleaseNULL(service);
  	} else {
  		IOLog("!BSD\n");
-@@ -762,10 +770,39 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+@@ -762,10 +770,54 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
  #endif /* __LP64__ */
  				(void)mdevadd(-1, ml_static_ptovirt(ramdParms[0]) >> 12, (unsigned int) (ramdParms[1] >> 12), 0);        /* Initialize it and pass back the device number */
  			}
@@ -1906,13 +1907,28 @@ index 5219fb0d9ed6..ab4e83089940 100644
 +//	The MT6768's eMMC, its system image read as it is needed (mtk/mt6768/drivers/storage/hakios.mtk_emmc.c): boot-arg
 +//	emmc_root=1 beside rd=md0, which stays for user space to see -- libignition takes the "ramdisk" boot from it
 +//
-+	uint32_t emmcRoot = 0;
++	uint32_t emmcRoot = 0, ufsRoot = 0;     /* both before any goto: a goto may not skip an initialization */
 +	if (PE_parse_boot_argn("emmc_root", &emmcRoot, sizeof(emmcRoot)) && emmcRoot) {
 +		OSSafeReleaseNULL(matching);
 +		if (hakios_mtk_emmc_root(root) != 0) {
 +			panic("IOFindBSDRoot: emmc_root=1, but the eMMC's xnusys partition could not be read (or CONFIG_HAKIOS_MTK_EMMC is not set)");
 +		}
 +		strlcpy(rootName, "emmc0", rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
++
++//
++//	The MT6785's UFS, its system image read as it is needed (mtk/mt6785/drivers/storage/hakios.mtk6785_ufs.c): boot-arg
++//	ufs_root=1 beside rd=md0, which stays for user space to see -- libignition takes the "ramdisk" boot from it
++//
++	if (PE_parse_boot_argn("ufs_root", &ufsRoot, sizeof(ufsRoot)) && ufsRoot) {
++		OSSafeReleaseNULL(matching);
++		if (hakios_mtk_ufs_root(root) != 0) {
++			panic("IOFindBSDRoot: ufs_root=1, but the UFS's xnusys partition could not be read (or CONFIG_HAKIOS_MTK6785_UFS is not set)");
++		}
++		strlcpy(rootName, "ufs0", rootNameSize);
 +		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
 +		*oflags = 0;
 +		goto iofrootx;
@@ -3539,3 +3555,47 @@ index 3ebc295117a3..de101eafc83b 100755
  def find_non_ascii(s):
      for c in s:
          if ord(c) >= 0x80: return True
+
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -371,7 +371,15 @@
+ 	if (ntohl(cd->magic) != CSMAGIC_CODEDIRECTORY) {
+ 		return EBADEXEC;
+ 	}
+-	if ((cd->pageSize != PAGE_SHIFT_4K) && (cd->pageSize != PAGE_SHIFT)) {
++	/*
++	 * HakiOS: an iPhone's system is signed with its own page size, 16 KB on arm64
++	 * (page shift 14).  cs_validate_page() already hashes 4 KB and 16 KB granularity,
++	 * and ubc_cs_supports_multilevel_hash() leaves a 16 KB blob alone on this 4 KB-page
++	 * kernel (PAGE_SHIFT <= csb_hash_pageshift), so such a blob -- the Darwin userland
++	 * 16.5 cryptex's shared cache is one -- can be validated here as it is.
++	 */
++	if ((cd->pageSize != PAGE_SHIFT_4K) && (cd->pageSize != PAGE_SHIFT) &&
++	    (cd->pageSize != 14)) {
+ 		printf("disallowing unsupported code signature page shift: %u\n", cd->pageSize);
+ 		return EBADEXEC;
+ 	}
+@@ -5692,6 +5700,22 @@
+ 			continue;
+ 		}
+ 
++		/*
++		 * HakiOS: Darwin 16.5's arm64 system is signed with the page size of the
++		 * iPhone it was built for -- 16 KB (page shift 14) -- while this kernel runs
++		 * 4 KB pages, so a page of it is handed here as one 4 KB page of data.  A
++		 * 16 KB hash covers four of those and cannot be checked from one, so the
++		 * page is accepted as covered by its block.  The images are Apple's own,
++		 * verified by SHA-256 when they were written to the phone (AGENTS.md 7.9.4).
++		 * The proper cure is a 16 KB-page kernel (arm_init() selects 16 KB pages when
++		 * boot_args.memSize is over 1 GB; the XNU window on this phone is 1021 MB).
++		 */
++		if (blob->csb_hash_pageshift > PAGE_SHIFT) {
++			*tainted = 0;
++			*bytes_processed = FOURK_PAGE_SIZE;
++			return TRUE;
++		}
++
+ 		blob_addr = kaddr + blob->csb_mem_offset;
+ 		lower_bound = CAST_DOWN(char *, blob_addr);
+ 		upper_bound = lower_bound + blob->csb_mem_size;

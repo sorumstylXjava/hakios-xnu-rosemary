@@ -52,7 +52,7 @@ void hakios_mtk_connsys_init(void);    /* boot-arg connsys_step=N: the MT6768's 
 void hakios_mt6833_ccci_init(void);    /* boot-arg cellular=1: MT6833 CCCI 4G LTE packet data */
 void hakios_mtk_emmc_devfs(void);      /* /dev/emmc0, /dev/remmc0: the MT6768's eMMC partition xnusys, read only */
 int hakios_mtk_emmc_root(dev_t *root); /* emmc_root=1: that partition as the root; 0 or an errno */
-void hakios_mtk_ufs_devfs(void);       /* /dev/ufs0, /dev/rufs0: the MT6833's UFS partition xnusys, read only */
+void hakios_mtk_ufs_devfs(void);       /* /dev/ufs0, /dev/rufs0: an MT6833/MT6785 UFS partition xnusys, read only */
 int hakios_mtk_ufs_root(dev_t *root);  /* ufs_root=1: that partition as the root; 0 or an errno */
 /* a line kept and said again every minute, so that it reaches the end of a run's log (hakios.mali.c; else only said) */
 void hakios_keep(const char *format, ...) __printflike(1, 2);

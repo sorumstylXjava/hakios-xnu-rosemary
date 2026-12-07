@@ -2,7 +2,8 @@
  * fbdiag: does code that LK boots run, where is the framebuffer the panel shows, and how is
  * OVL0 set up? Packed in front of Android's kernel (tools/chainboot.py). Read-only on the display
  * hardware. Results go on the screen and into the ramoops console; after FBDIAG_SECONDS it
- * starts Android's kernel, and the report is /sys/fs/pstore/console-ramoops-0.
+ * starts Android's kernel, and the report is /sys/fs/pstore/console-ramoops on a 4.14 kernel
+ * (console-ramoops-0 on 4.19).
  */
 #include <stdint.h>
 #include "mtkdbg.h"
