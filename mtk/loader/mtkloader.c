@@ -139,6 +139,46 @@
 #define ZONE_WRITE_TEST     0
 #endif
 /*
+ * TRACE_TAGS: a unique tag (CNTPCT, CurrentEL) at three points of the normal path, each flushed:
+ * after plog_reset(), after boot_choice() and just before jump_to_kernel(). TRACE_STOP: stop
+ * there instead of jumping (build A of the bisect, so the loader alone is measured).
+ */
+/*
+ * P0_TEST: prove the program was entered at all. One unique tag in the zone (flushed) and a
+ * 10-second watchdog -- a fast reboot loop the eye cannot miss, and it does not depend on any
+ * memory being readable. Test build only.
+ */
+#ifndef P0_TEST
+#define P0_TEST             0
+#endif
+#ifndef TRACE_TAGS
+#define TRACE_TAGS          0
+#endif
+#ifndef TRACE_STOP
+#define TRACE_STOP          0
+#endif
+#ifndef WDT_STAGES
+#define WDT_STAGES          0
+#endif
+#ifndef PRE_P0_ARM
+#define PRE_P0_ARM          0
+#endif
+#ifndef START_WDT_ONLY
+#define START_WDT_ONLY      0
+#endif
+#ifndef PARK_AFTER_P0
+#define PARK_AFTER_P0       0
+#endif
+#ifndef BISECT_AT
+#define BISECT_AT           0
+#endif
+#if TRACE_TAGS
+static void trace_tag(const char *where);
+#endif
+#if BISECT_AT
+static void bisect_park(void);
+#endif
+/*
  * RESCUE_LOG_FIRST: one-off recovery build. Take the XNU log that the previous run left in DRAM
  * (rescue_log reads it through the payload's own symbols), put it in ramoops, and go back to
  * Android. Do this before anything that could overwrite DRAM -- in particular before booting
@@ -1730,6 +1770,9 @@ void xnu_returned(uint64_t log_pa, uint64_t len, uint64_t reason, uint64_t code,
 	struct span sp = { (const volatile char *)log_pa, len };
 
 	wdt_disable();
+#if TRACE_TAGS
+	trace_tag("P4 xnu_returned");
+#endif
 	xnu_back = 1;
 	marker_set(MARK_DONE);
 	uint64_t screen = fbc.base;
@@ -2054,6 +2097,25 @@ static void plog_flush(void)
 	dcache_clean_range(MARKER_PA, 192);
 #endif
 }
+
+#if TRACE_TAGS
+/* A unique line (the system counter differs every boot) at each step of the normal path. */
+static void trace_tag(const char *where)
+{
+	uint64_t el, ticks = dbg_ticks();
+
+	__asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
+	/* dbg_puts, not out(): out() polls the UART first and can hang before the zone is written. */
+	dbg_puts("[TAG] ");
+	dbg_puts(where);
+	dbg_puts(" ticks ");
+	dbg_hex(ticks, 16);
+	dbg_puts(" EL ");
+	dbg_dec(el >> 2);
+	dbg_puts("\n");
+	plog_flush();
+}
+#endif
 
 /*
  * The log of the kernel that was started (xsyms, filled by run_xnu before the watcher starts), as
@@ -2503,6 +2565,11 @@ static void __attribute__((noreturn)) run_xnu(void)
 	struct payload_info pi;
 	struct xnu_syms s;
 
+#if BISECT_AT == 6
+	trace_tag("R0 run_xnu entered");
+	bisect_park();
+#endif
+
 	/*
 	 * A board that has not chosen XNU's physical window (BOARD_XNU_MEM_SIZE 0) gets a refusal,
 	 * not memory that may belong to the modem, the TEE or nobody. devices/rosemary/loader.h
@@ -2526,6 +2593,10 @@ static void __attribute__((noreturn)) run_xnu(void)
 	out(" bytes, ramdisk ");
 	out_dec(pi.ramdisk_size);
 	out(" bytes\n");
+#if BISECT_AT == 7
+	trace_tag("R1 payload parsed");
+	bisect_park();
+#endif
 
 	const struct mach_header_64 *mh = (const struct mach_header_64 *)pi.kernel;
 	uint64_t vm_hi = 0, entry_va = 0;
@@ -2551,6 +2622,10 @@ static void __attribute__((noreturn)) run_xnu(void)
 	out(", entry ");
 	out_hex(kva_to_pa(entry_va));
 	out("\n");
+#if BISECT_AT == 8
+	trace_tag("R2 segments loaded");
+	bisect_park();
+#endif
 
 	find_syms(pi.kernel, &s);
 	xsyms = s;
@@ -2692,9 +2767,17 @@ static void __attribute__((noreturn)) run_xnu(void)
 	}
 	uint64_t sys_pa = sys_size ? SYSTEM_PA : 0;
 	uint64_t sys_span = (sys_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
+#if BISECT_AT == 9
+	trace_tag("R3 copies done");
+	bisect_park();
+#endif
 
 	uint64_t dt_pa = sys_size ? sys_pa + sys_span : rd_pa + rd_size;
 	uint32_t dt_len = build_device_tree(dt_pa, rd_pa, rd_size, sys_pa, sys_span);
+#if BISECT_AT == 10
+	trace_tag("R4 dt built");
+	bisect_park();
+#endif
 	uint64_t ba_pa = (dt_pa + dt_len + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
 	uint64_t top = ba_pa + PAGE_SIZE_MAX;
 
@@ -2839,6 +2922,18 @@ static void __attribute__((noreturn)) run_xnu(void)
 		*(volatile uint8_t *)kva_to_pa(s.log_wrapped) = 0;
 	}
 	out("Jumping to XNU...\n");
+#if TRACE_TAGS
+	trace_tag("P3 before jump");
+#endif
+#if TRACE_STOP
+#if BISECT_AT == 4
+	bisect_park();
+#else
+	for (;;) {
+		__asm__ volatile("wfe");
+	}
+#endif
+#endif
 	marker_set(MARK_RUNNING);
 	jump_to_kernel(kva_to_pa(entry_va), ba_pa);
 	__builtin_unreachable();
@@ -4049,8 +4144,86 @@ static void band_raw(uint32_t stage, uint32_t color)
 static volatile int stagebands_halt = 1;
 #endif
 
+#if WDT_STAGES
+static volatile int wdt_stage_park = 1;
+
+static inline void wdt_stage_arm(uint32_t length)
+{
+	wr32(TOPRGU_LENGTH, length);
+	wr32(TOPRGU_RESTART, TOPRGU_RESTART_KEY);
+	wr32(TOPRGU_MODE, TOPRGU_MODE_KEY | 0x1u);
+}
+#endif
+
+#if BISECT_AT
+static volatile int bisect_halt = 1;
+
+/* Exit through a warm watchdog reset, so DRAM (and the zone) survives the test. */
+static void bisect_park(void)
+{
+	wr32(TOPRGU_LENGTH, 0xc008u);
+	wr32(TOPRGU_RESTART, TOPRGU_RESTART_KEY);
+	wr32(TOPRGU_MODE, TOPRGU_MODE_KEY | 0x1u);
+	while (bisect_halt) {
+		__asm__ volatile("wfe");
+	}
+}
+#endif
+
 void mtkloader_main(uint64_t dtb)
 {
+#if PRE_P0_ARM
+	/* Test: the same TOPRGU writes the staged build makes just before P0. */
+	wr32(TOPRGU_LENGTH, 0xa008u);
+	wr32(TOPRGU_RESTART, TOPRGU_RESTART_KEY);
+	wr32(TOPRGU_MODE, TOPRGU_MODE_KEY | 0x1u);
+#endif
+#if WDT_STAGES && !START_WDT_ONLY
+	wdt_stage_arm(0xa008u);
+#endif
+#if TRACE_TAGS
+	trace_tag("P0 entered");
+#endif
+#if PARK_AFTER_P0
+	{
+		/* Volatile, so the compiler keeps the whole normal path behind it (full-size build). */
+		static volatile int park_after_p0 = 1;
+
+		if (park_after_p0) {
+			for (;;) {
+				__asm__ volatile("wfe");
+			}
+		}
+	}
+#endif
+#if WDT_STAGES && !START_WDT_ONLY
+	wdt_stage_arm(0xc008u);
+	if (wdt_stage_park) {
+		for (;;) {
+			__asm__ volatile("wfe");
+		}
+	}
+#endif
+#if P0_TEST
+	{
+		uint64_t el, ticks = dbg_ticks();
+
+		__asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
+		dbg_puts("[TAG] P0 entered ticks ");
+		dbg_hex(ticks, 16);
+		dbg_puts(" EL ");
+		dbg_dec(el >> 2);
+		dbg_puts("\n");
+		plog_flush();
+		/* A 10 s watchdog: a fast, unmistakable reboot loop if this code runs. */
+		wr32(TOPRGU_LENGTH, ((10u * 32768u / 512u) << 5) | 0x8u);
+		wr32(TOPRGU_RESTART, TOPRGU_RESTART_KEY);
+		wr32(TOPRGU_MODE, TOPRGU_MODE_KEY | 0x1u);
+		for (;;) {
+			__asm__ volatile("wfe");
+		}
+	}
+#endif
 #if ZONE_WRITE_TEST
 	{
 		static volatile uint32_t bss_word;
@@ -4234,6 +4407,10 @@ void mtkloader_main(uint64_t dtb)
 	dbg_puts("stage bands: marker_get() returned\n");
 #endif
 	wdt_disable();
+#if BISECT_AT == 1
+	trace_tag("PW after wdt_disable");
+	bisect_park();
+#endif
 #if LOADER_ENTRYTAG
 	dbg_puts("== entrytag: wdt_disable returned ==\n");
 #endif
@@ -4342,7 +4519,17 @@ void mtkloader_main(uint64_t dtb)
 		chain_android();
 	}
 
+#if BISECT_AT == 2
+	trace_tag("PR before plog_reset");
+	bisect_park();
+#endif
 	plog_reset();
+#if TRACE_TAGS
+	trace_tag("P1 after plog_reset");
+#endif
+#if BISECT_AT == 3
+	bisect_park();
+#endif
 #if TOUCH_PROBE && BOARD_TOUCH_TCM
 	fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
 	fbc.x = 0;
@@ -4376,6 +4563,12 @@ void mtkloader_main(uint64_t dtb)
 	if (!boot_choice()) {
 		chain_android();
 	}
+#if TRACE_TAGS
+	trace_tag("P2 after boot_choice");
+#endif
+#if BISECT_AT == 5
+	bisect_park();
+#endif
 	fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
 	fbc.x = 0;
 	fbc.y = fbc.top = 0;

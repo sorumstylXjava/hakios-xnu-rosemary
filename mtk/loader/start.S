@@ -1,8 +1,27 @@
-/*
- * mtkloader entry. LK starts this as a Linux arm64 Image: at 0x40080000, MMU and caches off,
- * x0 = LK's device tree. All memory is device memory until XNU turns its MMU on, so the C code
- * is built without SIMD and with strict alignment (build.sh).
- */
+#ifndef WDT_STAGES
+#define WDT_STAGES 0
+#endif
+#ifndef EARLY_WDT_HALT
+#define EARLY_WDT_HALT 0
+#endif
+
+#if WDT_STAGES
+.macro wdt_stage len
+    movz    x16, #0x1000, lsl #16
+    movk    x16, #0x7000
+    mov     w17, #\len
+    str     w17, [x16, #4]
+    mov     w17, #0x1971
+    str     w17, [x16, #8]
+    movz    w17, #0x2200, lsl #16
+    movk    w17, #1
+    str     w17, [x16]
+.endm
+#else
+.macro wdt_stage len
+.endm
+#endif
+
 .global _start
 .global jump_to_kernel
 .global chain_stub
@@ -17,21 +36,36 @@
 .section .text.boot
 
 _start:
-    /* Linux ARM64 Image header (64 bytes); tools/chainboot.py fills image_size, res2, res3 */
-    b       primary_entry       /* code0 */
-    .word   0                   /* code1 */
-    .quad   0x80000             /* text_offset */
-    .quad   0x02000000          /* image_size */
-    .quad   0x0a                /* flags: little-endian, 4K pages, anywhere */
-    .quad   0                   /* res2: length of Android's Image (at CHAIN_OFFSET) */
-    .quad   0                   /* res3: offset of the XNU payload ("XNUP") from _start */
-    .quad   0                   /* res4 */
+
+    b       primary_entry
+    .word   0
+    .quad   0x80000
+    .quad   0x02000000
+    .quad   0x0a
+    .quad   0
+    .quad   0
+    .quad   0
     .ascii  "ARM\x64"
     .word   0
 
 primary_entry:
     msr     daifset, #0xf
     mov     x19, x0
+#if EARLY_WDT_HALT
+    /* Proves LK entered this image: a 5 s watchdog, then stop, before any other code. */
+    movz    x16, #0x1000, lsl #16
+    movk    x16, #0x7000
+    mov     w17, #0x2008
+    str     w17, [x16, #4]
+    mov     w17, #0x1971
+    str     w17, [x16, #8]
+    movz    w17, #0x2200, lsl #16
+    movk    w17, #1
+    str     w17, [x16]
+1:  wfe
+    b       1b
+#endif
+    wdt_stage 0x4008
 
     mrs     x1, CurrentEL
     lsr     x1, x1, #2
@@ -43,10 +77,11 @@ primary_entry:
     b       20f
 10: msr     vbar_el1, x2
 20:
-    /* Stack just below the load address (0x40078000), BSS cleared */
+
     adr     x0, _start
     sub     x0, x0, #0x8000
     mov     sp, x0
+    wdt_stage 0x6008
     ldr     x0, =__bss_start
     ldr     x1, =__bss_end
 1:  cmp     x0, x1
@@ -54,12 +89,12 @@ primary_entry:
     str     xzr, [x0], #8
     b       1b
 2:
+    wdt_stage 0x8008
     mov     x0, x19
     bl      mtkloader_main
 3:  wfe
     b       3b
 
-/* jump_to_kernel(entry_pa, boot_args_pa): enter XNU at EL1h, MMU and caches off */
 jump_to_kernel:
     msr     daifset, #0xf
     mov     x16, x0
@@ -68,9 +103,9 @@ jump_to_kernel:
     lsr     x2, x2, #2
     cmp     x2, #2
     b.ne    1f
-    mov     x2, #(1 << 31)      /* HCR_EL2.RW: EL1 is AArch64 */
+    mov     x2, #(1 << 31)
     msr     hcr_el2, x2
-    mov     x2, #0x3c5          /* EL1h, DAIF masked */
+    mov     x2, #0x3c5
     msr     spsr_el2, x2
     msr     elr_el2, x16
     eret
@@ -85,10 +120,6 @@ jump_to_kernel:
     isb
     br      x16
 
-/*
- * chain_stub(dtb, dst, src, len, entry): copy Android's Image down over this program and enter
- * it as LK would have. C copies the stub out of the way first. Position independent.
- */
 chain_stub:
 1:  ldr     x6, [x2], #8
     str     x6, [x1], #8
@@ -104,12 +135,6 @@ chain_stub:
     br      x4
 chain_stub_end:
 
-/*
- * XNU comes back here (loader_stub_slot[1], see xnu/files/osfmk/arm64/loader_return.c): after a
- * panic or an orderly end with the MMU on and this page mapped 1:1, or from its early exception
- * vector with the MMU off. x0 = log PA, x1 = log length, x2 = reason (0 end, 1 early exception,
- * 2 checkpoint), x3 = code (ESR for an exception), x4 = ELR, x5 = FAR.
- */
 xnu_return_stub:
     msr     daifset, #0xf
     mov     x19, x0
@@ -120,7 +145,7 @@ xnu_return_stub:
     mov     x24, x5
     mov     x25, x29
     mov     x26, x30
-    /* What XNU has only in its caches (its stack, its globals) goes to RAM before they go off */
+
     bl      dcache_clean_all
     mrs     x9, sctlr_el1
     bic     x9, x9, #0x1
@@ -137,7 +162,7 @@ xnu_return_stub:
     msr     vbar_el1, x9
     adrp    x9, xnu_fp
     add     x9, x9, :lo12:xnu_fp
-    str     x25, [x9]            /* XNU's frame pointer and lr: mtkloader.c walks its stack */
+    str     x25, [x9]
     str     x26, [x9, #8]
     mrs     x10, tcr_el1
     str     x10, [x9, #16]
@@ -155,26 +180,25 @@ xnu_return_stub:
 1:  wfe
     b       1b
 
-/* Clean and invalidate every data/unified cache level up to the point of coherency, by set/way. */
 dcache_clean_all:
     mrs     x0, clidr_el1
     and     w3, w0, #0x07000000
-    lsr     w3, w3, #23          /* LoC * 2 */
+    lsr     w3, w3, #23
     cbz     w3, 5f
-    mov     w10, #0              /* level * 2 */
-1:  add     w2, w10, w10, lsr #1 /* level * 3 */
+    mov     w10, #0
+1:  add     w2, w10, w10, lsr #1
     lsr     w1, w0, w2
     and     w1, w1, #7
     cmp     w1, #2
-    b.lt    4f                   /* no data cache at this level */
+    b.lt    4f
     msr     csselr_el1, x10
     isb
     mrs     x1, ccsidr_el1
     and     w2, w1, #7
-    add     w2, w2, #4           /* log2(line size) */
-    ubfx    w4, w1, #3, #10      /* ways - 1 */
+    add     w2, w2, #4
+    ubfx    w4, w1, #3, #10
     clz     w5, w4
-    ubfx    w7, w1, #13, #15     /* sets - 1 */
+    ubfx    w7, w1, #13, #15
 2:  mov     w9, w4
 3:  lsl     w6, w9, w5
     orr     w11, w10, w6
@@ -192,13 +216,11 @@ dcache_clean_all:
     isb
     ret
 
-/* PSCI SYSTEM_RESET through ATF, which keeps DRAM refreshed (unlike a bare watchdog reset). */
 psci_system_reset:
     ldr     x0, =0x84000009
     smc     #0
     ret
 
-/* psci_cpu_on(mpidr, entry_pa, context): 0 on success */
 psci_cpu_on:
     mov     x3, x2
     mov     x2, x1
@@ -207,7 +229,6 @@ psci_cpu_on:
     smc     #0
     ret
 
-/* Second core, started by PSCI CPU_ON while XNU runs on the first: MMU and caches off. */
 watcher_entry:
     msr     daifset, #0xf
     adrp    x9, mtk_vectors
@@ -219,15 +240,10 @@ watcher_entry:
 1:  wfe
     b       1b
 
-/*
- * mmu_on(l1_table_pa): 4K granule, 39-bit addresses from one level-1 table of 1 GB blocks,
- * MAIR attr 0 device nGnRnE, attr 1 normal write-back. Inner shareable, so this core's
- * cached reads see what the other cores have in their caches.
- */
 mmu_on:
     ldr     x1, =0xff00
     msr     mair_el1, x1
-    ldr     x1, =0x200803519     /* IPS 40 bit, EPD1, SH0 inner, ORGN0/IRGN0 WB, T0SZ 25 */
+    ldr     x1, =0x200803519
     msr     tcr_el1, x1
     msr     ttbr0_el1, x0
     isb
@@ -242,7 +258,6 @@ mmu_on:
     isb
     ret
 
-/* dcache_clean_range(va, len): clean and invalidate to the point of coherency */
 dcache_clean_range:
     add     x1, x0, x1
     bic     x0, x0, #63
@@ -253,13 +268,9 @@ dcache_clean_range:
     dsb     sy
     ret
 
-/*
- * irq_wait(ticks): unmask IRQs and wait, so a timer interrupt can be taken; returns the number
- * of interrupts the handler saw. irq_count and irq_intid are C globals (mtkloader.c).
- */
 irq_wait:
     mov     x19, x0
-    msr     daifclr, #0x3        /* IRQ and FIQ on */
+    msr     daifclr, #0x3
     isb
 1:  isb
     mrs     x0, cntpct_el0
@@ -272,7 +283,6 @@ irq_wait:
     ldr     x0, [x0]
     ret
 
-/* IRQ at EL1: take the interrupt, remember its number, silence both timers, end it. */
 irq_entry:
     sub     sp, sp, #0x60
     stp     x0, x1, [sp, #0x00]
@@ -287,12 +297,12 @@ irq_entry:
     adrp    x1, irq_intid
     add     x1, x1, :lo12:irq_intid
     str     x0, [x1]
-    mov     x3, #2               /* IMASK: stop the timer asking */
+    mov     x3, #2
     msr     cntv_ctl_el0, x3
     msr     cntp_ctl_el0, x3
     isb
     cmp     x0, #1020
-    b.hs    1f                   /* 1023 = spurious: nothing to end */
+    b.hs    1f
     msr     ICC_EOIR1_EL1, x0
     isb
 1:  ldp     x0, x1, [sp, #0x00]
@@ -301,7 +311,6 @@ irq_entry:
     add     sp, sp, #0x60
     eret
 
-/* Any exception in the loader: ESR/ELR/FAR and the vector offset to C (loader_fault). */
 .macro vec off
     .balign 0x80
     mov     x0, #\off
