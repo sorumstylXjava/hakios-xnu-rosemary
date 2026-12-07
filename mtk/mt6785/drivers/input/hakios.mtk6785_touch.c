@@ -79,6 +79,24 @@ wr(vm_offset_t base, uint32_t at, uint32_t value)
 	*(volatile uint32_t *)(base + at) = value;
 }
 
+/*
+ * The i2c controller's registers are 16 bits wide (i2c-mtk.c writes them with writew and
+ * reads them with readw); only the AP-DMA beside it takes 32-bit accesses. A 32-bit write to
+ * CONTROL loses DMAACK_EN and ASYNC_MODE -- measured: a written 0x33e reads back 0x3e, and a
+ * DMA transfer then never completes.
+ */
+static inline uint16_t
+rd16(vm_offset_t base, uint32_t at)
+{
+	return *(volatile uint16_t *)(base + at);
+}
+
+static inline void
+wr16(vm_offset_t base, uint32_t at, uint16_t value)
+{
+	*(volatile uint16_t *)(base + at) = value;
+}
+
 /* ---- the i2c controller (i2c-mtk.h, I2C_REGS_OFFSET_V2: this SoC is "ver 2") ---- */
 
 #define I2C_DATA            0x00
@@ -147,6 +165,38 @@ wr(vm_offset_t base, uint32_t at, uint32_t value)
 #define I2C_EXT_CONF_6785   0x1801
 #define I2C_DELAY_LEN_5SCL  0x000a
 
+/* ---- the clocks (clk-mt6785.c, clk-gate.c, clk-mux.c) ---- */
+
+#define TOP_CK_CFG_0        0x020
+#define TOP_CK_CFG_0_SET    0x024
+#define TOP_CK_CFG_0_CLR    0x028
+#define TOP_CK_CFG_9        0x0b0
+#define TOP_CK_CFG_9_SET    0x0b4
+#define TOP_CK_CFG_9_CLR    0x0b8
+#define TOP_CK_CFG_UPDATE   0x008
+#define AXI_SEL_FIELD       0x3u
+#define AXI_SEL_GATE        (1u << 7)   /* 1 = gated off; enable writes it to CLR */
+#define AXI_SEL_UPDATE      (1u << 0)
+#define I2C_SEL_FIELD       0x3u
+#define I2C_SEL_GATE        (1u << 7)   /* 1 = gated off; enable writes it to CLR */
+#define I2C_SEL_UPDATE      (1u << 5)
+
+/*
+ * clk-gate.c: mtk_clk_gate_ops_setclr's enable is mtk_cg_clr_bit(), which writes the bit to
+ * the CLR register; is_enabled is mtk_cg_bit_is_cleared(), so a STA bit of 0 means the clock
+ * is on. Writing the SET register gates the clock off -- measured: INFRA1_STA stayed 0x40000
+ * (bit 18 set) and the AP-DMA ignored every write.
+ */
+#define INFRA0_CG_CLR       0x084
+#define INFRA1_CG_CLR       0x08c
+#define INFRA2_CG_CLR       0x0a8
+#define INFRA0_CG_STA       0x090
+#define INFRA1_CG_STA       0x094
+#define INFRA2_CG_STA       0x0ac
+#define INFRA_I2C0_CG       (1u << 11)
+#define INFRA_AP_DMA_CG     (1u << 18)
+#define INFRA_I2C5_CG       (1u << 18)
+
 struct mtk_i2c {
 	vm_offset_t regs, dma;
 	bool push_pull;
@@ -158,19 +208,21 @@ static struct mtk_i2c i2c5 = { 0, 0, true };    /* the MT6360's LDO bank: push-p
 static void
 i2c_init(struct mtk_i2c *bus)
 {
-	wr(bus->regs, I2C_INTR_MASK, 0);
-	wr(bus->regs, I2C_INTR_STAT, I2C_INTR_ALL);
-	wr(bus->regs, I2C_SOFTRESET, 1);
-	wr(bus->regs, I2C_IO_CONFIG, bus->push_pull ? 0x0 : 0x3);
-	wr(bus->regs, I2C_TIMING, I2C_TIMING_400K);
-	wr(bus->regs, I2C_LTIMING, I2C_LTIMING_400K);
-	wr(bus->regs, I2C_HS, 0);
-	wr(bus->regs, I2C_CLOCK_DIV, I2C_CLOCK_DIV_5);
-	wr(bus->regs, I2C_HW_TIMEOUT, I2C_HW_TIMEOUT_400K);
-	wr(bus->regs, I2C_EXT_CONF, I2C_EXT_CONF_6785);
-	wr(bus->regs, I2C_DELAY_LEN, I2C_DELAY_LEN_5SCL);
+	wr16(bus->regs, I2C_INTR_MASK, 0);
+	wr16(bus->regs, I2C_INTR_STAT, I2C_INTR_ALL);
+	wr16(bus->regs, I2C_SOFTRESET, 1);
+	wr16(bus->regs, I2C_IO_CONFIG, bus->push_pull ? 0x0 : 0x3);
+	wr16(bus->regs, I2C_TIMING, I2C_TIMING_400K);
+	wr16(bus->regs, I2C_LTIMING, I2C_LTIMING_400K);
+	wr16(bus->regs, I2C_HS, 0);
+	wr16(bus->regs, I2C_CLOCK_DIV, I2C_CLOCK_DIV_5);
+	wr16(bus->regs, I2C_HW_TIMEOUT, I2C_HW_TIMEOUT_400K);
+	wr16(bus->regs, I2C_EXT_CONF, I2C_EXT_CONF_6785);
+	wr16(bus->regs, I2C_DELAY_LEN, I2C_DELAY_LEN_5SCL);
 	wr(bus->dma, DMA_RST, 1);               /* warm reset; EN must fall back to 0 */
 	delay(5);
+	wr(bus->dma, DMA_RST, 0);               /* release it: the bit is a level on this block */
+	delay(1);
 	if (rd(bus->dma, DMA_EN) != 0) {
 		printf("mtk6785touch: the i2c dma at %#lx does not reset\n", (unsigned long)bus->dma);
 	}
@@ -190,6 +242,7 @@ i2c_xfer(struct mtk_i2c *bus, uint8_t addr, const uint8_t *write, uint32_t wlen,
 	bool wrrd = wlen != 0 && rlen != 0;
 	uint32_t control = I2C_CONTROL_ACKERR_DET_EN | I2C_CONTROL_CLK_EXT_EN;
 	uint32_t status = 0;
+	static bool dma_setup_shown = false;
 
 	if (wrrd) {
 		control |= I2C_CONTROL_DIR_CHANGE | I2C_CONTROL_RS;
@@ -198,55 +251,66 @@ i2c_xfer(struct mtk_i2c *bus, uint8_t addr, const uint8_t *write, uint32_t wlen,
 		control |= I2C_CONTROL_DMA_EN | I2C_CONTROL_DMAACK_EN | I2C_CONTROL_ASYNC_MODE;
 	}
 
-	wr(bus->regs, I2C_SLAVE_ADDR, ((uint32_t)addr << 1) | (wlen == 0 ? 1u : 0u));
-	wr(bus->regs, I2C_INTR_STAT, I2C_INTR_ALL);
-	wr(bus->regs, I2C_FIFO_ADDR_CLR, 1);
-	wr(bus->regs, I2C_CONTROL, control);
-	wr(bus->regs, I2C_TRANSFER_LEN, wlen);
-	wr(bus->regs, I2C_TRANSAC_LEN, wrrd ? 2 : 1);
+	wr16(bus->regs, I2C_SLAVE_ADDR, ((uint32_t)addr << 1) | (wlen == 0 ? 1u : 0u));
+	wr16(bus->regs, I2C_INTR_STAT, I2C_INTR_ALL);
+	wr16(bus->regs, I2C_FIFO_ADDR_CLR, 1);
+	wr16(bus->regs, I2C_CONTROL, control);
+	/* A plain read puts its length in TRANSFER_LEN; a WrRd keeps the read in the AUX one. */
+	wr16(bus->regs, I2C_TRANSFER_LEN, wlen != 0 ? wlen : rlen);
+	wr16(bus->regs, I2C_TRANSAC_LEN, wrrd ? 2 : 1);
 	if (wrrd) {
-		wr(bus->regs, I2C_TRANSFER_LEN_AUX, rlen);
+		wr16(bus->regs, I2C_TRANSFER_LEN_AUX, rlen);
 	}
 
 	if (dma) {
-		/*
-		 * i2c-mtk.c, WrRd larger than the FIFO: the write (the command) goes through the FIFO
-		 * and the AP-DMA carries the read alone, so DMA_CON is RX. Configuring the DMA for TX
-		 * and waiting for the controller to turn it round never completes (status 0).
-		 */
-		for (uint32_t i = 0; i < wlen; i++) {
-			*(volatile uint8_t *)(bus->regs + I2C_DATA) = write[i];
+		/* i2c-mtk.c, WrRd: CON = 0, both TX and RX addresses set, TX_LEN wlen, RX_LEN rlen. */
+		if (wlen != 0) {
+			memcpy((void *)dma_buf, write, wlen);
 		}
-		flush_dcache64(dma_pa, rlen, TRUE);
+		flush_dcache64(dma_pa, wlen > rlen ? wlen : rlen, TRUE);
 		wr(bus->dma, DMA_INT_FLAG, 0);
-		wr(bus->dma, DMA_CON, 1u);        /* RX */
+		wr(bus->dma, DMA_CON, wlen == 0 ? 1u : 0u);
+		wr(bus->dma, DMA_TX_MEM_ADDR, (uint32_t)dma_pa);
 		wr(bus->dma, DMA_RX_MEM_ADDR, (uint32_t)dma_pa);
+		wr(bus->dma, DMA_TX_MEM_ADDR2, (uint32_t)(dma_pa >> 32));
 		wr(bus->dma, DMA_RX_MEM_ADDR2, (uint32_t)(dma_pa >> 32));
+		wr(bus->dma, DMA_TX_LEN, wlen);
 		wr(bus->dma, DMA_RX_LEN, rlen);
 		wr(bus->dma, DMA_EN, 1);
+		if (!dma_setup_shown) {
+			dma_setup_shown = true;
+			printf("mtk6785touch: dma setup: ctl %#x en %#x con %#x int %#x txlen %#x rxlen %#x\n",
+			    rd16(bus->regs, I2C_CONTROL), rd(bus->dma, DMA_EN),
+			    rd(bus->dma, DMA_CON), rd(bus->dma, DMA_INT_FLAG),
+			    rd(bus->dma, DMA_TX_LEN), rd(bus->dma, DMA_RX_LEN));
+		}
 	} else {
 		for (uint32_t i = 0; i < wlen; i++) {
 			*(volatile uint8_t *)(bus->regs + I2C_DATA) = write[i];
 		}
 	}
-	wr(bus->regs, I2C_MCU_INTR, 1);
+	wr16(bus->regs, I2C_MCU_INTR, 1);
 	__asm__ volatile("dsb sy");
-	wr(bus->regs, I2C_START, 1);
+	wr16(bus->regs, I2C_START, 1);
 
 	for (uint32_t spin = 0; spin < 1000000; spin++) {
-		status = rd(bus->regs, I2C_INTR_STAT);
+		status = rd16(bus->regs, I2C_INTR_STAT);
 		if ((status & I2C_INTR_ERRORS) != 0 || (status & I2C_TRANSAC_COMP) != 0) {
 			break;
 		}
 	}
 	if ((status & I2C_TRANSAC_COMP) == 0) {
-		printf("mtk6785touch: i2c %#x %s: status %#x\n", addr,
-		    (status & I2C_INTR_ERRORS) != 0 ? "error" : "timed out", status);
-		wr(bus->regs, I2C_INTR_STAT, I2C_INTR_ALL);
+		printf("mtk6785touch: i2c %#x %s: status %#x (dma en %#x con %#x int %#x rst %#x ctl %#x axi %#x g1 %#x pa %#llx)\n",
+		    addr, (status & I2C_INTR_ERRORS) != 0 ? "error" : "timed out", status,
+		    rd(bus->dma, DMA_EN), rd(bus->dma, DMA_CON), rd(bus->dma, DMA_INT_FLAG),
+		    rd(bus->dma, DMA_RST), rd16(bus->regs, I2C_CONTROL),
+		    rd(topckgen, TOP_CK_CFG_0), rd(infracfg, INFRA1_CG_STA),
+		    (unsigned long long)dma_pa);
+		wr16(bus->regs, I2C_INTR_STAT, I2C_INTR_ALL);
 		i2c_init(bus);
 		return false;
 	}
-	wr(bus->regs, I2C_INTR_STAT, I2C_INTR_ALL);
+	wr16(bus->regs, I2C_INTR_STAT, I2C_INTR_ALL);
 
 	if (read != NULL && rlen != 0) {
 		if (dma) {
@@ -322,25 +386,11 @@ pin_pull_up(unsigned pin)
 
 /* ---- the clocks (clk-mt6785.c, clk-gate.c, clk-mux.c) ---- */
 
-#define TOP_CK_CFG_9        0x0b0
-#define TOP_CK_CFG_9_SET    0x0b4
-#define TOP_CK_CFG_9_CLR    0x0b8
-#define TOP_CK_CFG_UPDATE   0x008
-#define I2C_SEL_FIELD       0x3u
-#define I2C_SEL_GATE        (1u << 7)   /* 1 = gated off; enable writes it to CLR */
-#define I2C_SEL_UPDATE      (1u << 5)
-
-#define INFRA0_CG_SET       0x080
-#define INFRA1_CG_SET       0x088
-#define INFRA2_CG_SET       0x0a4
-#define INFRA_I2C0_CG       (1u << 11)
-#define INFRA_AP_DMA_CG     (1u << 18)
-#define INFRA_I2C5_CG       (1u << 18)
-
 static void
 clocks_on(void)
 {
 	uint32_t cfg = rd(topckgen, TOP_CK_CFG_9);
+	uint32_t axi = rd(topckgen, TOP_CK_CFG_0);
 
 	wr(topckgen, TOP_CK_CFG_9_CLR, I2C_SEL_GATE);           /* gate bit is active low */
 	if ((cfg & I2C_SEL_FIELD) != 0) {
@@ -348,10 +398,28 @@ clocks_on(void)
 		wr(topckgen, TOP_CK_CFG_9_SET, 0);
 		wr(topckgen, TOP_CK_CFG_UPDATE, I2C_SEL_UPDATE);
 	}
-	wr(infracfg, INFRA0_CG_SET, INFRA_I2C0_CG);
-	wr(infracfg, INFRA1_CG_SET, INFRA_AP_DMA_CG);
-	wr(infracfg, INFRA2_CG_SET, INFRA_I2C5_CG);
+	/*
+	 * The AP-DMA gate's parent is the axi_sel mux, not clk26m. The vendor's clock driver
+	 * marks that mux CLK_IS_CRITICAL and opens its gate during boot; LK leaves it gated here
+	 * and a gated AP-DMA ignores every write -- EN stays 0 and CON reads back 0x8 whatever
+	 * we write (measured). Open the gate, give the mux clk26m and commit via its update bit.
+	 */
+	wr(topckgen, TOP_CK_CFG_0_CLR, AXI_SEL_GATE);
+	if ((axi & AXI_SEL_FIELD) != 0) {
+		wr(topckgen, TOP_CK_CFG_0_CLR, AXI_SEL_FIELD);  /* parent 0: clk26m */
+		wr(topckgen, TOP_CK_CFG_0_SET, 0);
+	}
+	wr(topckgen, TOP_CK_CFG_UPDATE, AXI_SEL_UPDATE);
+	printf("mtk6785touch: clock gates before: infra0 %#x, infra1 %#x, infra2 %#x\n",
+	    rd(infracfg, INFRA0_CG_STA), rd(infracfg, INFRA1_CG_STA),
+	    rd(infracfg, INFRA2_CG_STA));
+	wr(infracfg, INFRA0_CG_CLR, INFRA_I2C0_CG);
+	wr(infracfg, INFRA1_CG_CLR, INFRA_AP_DMA_CG);
+	wr(infracfg, INFRA2_CG_CLR, INFRA_I2C5_CG);
 	__asm__ volatile("dsb sy");
+	printf("mtk6785touch: clock gates after: infra0 %#x, infra1 %#x, infra2 %#x\n",
+	    rd(infracfg, INFRA0_CG_STA), rd(infracfg, INFRA1_CG_STA),
+	    rd(infracfg, INFRA2_CG_STA));
 }
 
 /* ---- the MT6360's LDO bank at 0x64 on i2c5 (mt6360_ldo_i2c.c) ---- */
@@ -428,8 +496,8 @@ ldo_update(uint8_t reg, uint8_t mask, uint8_t value)
 /* ---- the chip (fts_core.c) ---- */
 
 #define FTS_ADDR            0x38
-#define FTS_REG_REPORT      0x01
-#define FTS_REPORT_LEN      62          /* 10 fingers x 6 bytes + 2 */
+#define FTS_REG_REPORT      0x00        /* focaltech_core.c fts_read_touchdata(): buf[0] = 0x00 */
+#define FTS_REPORT_LEN      63          /* 10 fingers x 6 bytes + 3, data->pnt_buf_size */
 #define FTS_REG_CHIP_ID     0xa3
 #define FTS_REG_CHIP_ID2    0x9f
 #define FTS_CHIP_ID         0x5452
@@ -446,6 +514,11 @@ fts_report(uint8_t *report)
 	uint8_t command = FTS_REG_REPORT;
 
 	report[0] = command;
+	/*
+	 * focaltech_i2c.c's standard path passes a write message (the register, 0x00) and a read
+	 * message to i2c_transfer; i2c-mtk.c's mt_i2c_should_combine() turns that pair into a
+	 * WrRd. One transaction, 1 byte out and 63 bytes in through the AP-DMA.
+	 */
 	return i2c_xfer(&i2c0, FTS_ADDR, &command, 1, report + 1, FTS_REPORT_LEN);
 }
 
@@ -453,7 +526,7 @@ fts_report(uint8_t *report)
 
 #define FTS_MAX_FINGERS     10
 #define FTS_ONE_FINGER      6
-#define FTS_BASE            3           /* report[0] is the register byte; the fingers start at 3 */
+#define FTS_BASE            4           /* report[0] is the register; focaltech_core.h's FTS_TOUCH_X_H_POS is 3 */
 
 #define FTS_EVENT_DOWN      0
 #define FTS_EVENT_UP        1
@@ -501,6 +574,14 @@ static void
 report(const uint8_t *buffer, uint32_t length)
 {
 	bool seen[FTS_MAX_FINGERS] = { false };
+	static uint32_t shown;
+
+	if (shown < 8) {
+		shown++;
+		printf("mtk6785touch: report: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+		    buffer[0], buffer[1], buffer[2], buffer[3], buffer[4], buffer[5],
+		    buffer[6], buffer[7]);
+	}
 
 	for (unsigned i = 0; i < FTS_MAX_FINGERS; i++) {
 		uint32_t base = FTS_BASE + i * FTS_ONE_FINGER;
