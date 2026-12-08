@@ -566,6 +566,9 @@ static void uart_putc(char c)
 	wr32(MT6768_UART_BASE, (uint8_t)c);
 }
 
+static void plog_flush(void);
+static int plog_eager;          /* probe builds: put every finished line in DRAM at once */
+
 static void out_putc(char c)
 {
 	if (c == '\n') {
@@ -573,6 +576,9 @@ static void out_putc(char c)
 	}
 	uart_putc(c);
 	dbg_putc(c);
+	if (plog_eager && c == '\n') {
+		plog_flush();
+	}
 }
 
 static void out(const char *s)
@@ -4557,9 +4563,11 @@ void mtkloader_main(uint64_t dtb)
 		fb_rect(0, 0, PANEL_W, PANEL_H, 0xff000000u);
 		fbc.x = 0;
 		fbc.y = fbc.top = 0;
+		plog_eager = 1;         /* a hung probe must still leave its last line in ramoops */
 		out("== mtkloader: GPU probe ==\n");
 		gpu_probe();
-		plog_flush();           /* the probe's lines must be in DRAM before Android runs */
+		plog_eager = 0;
+		plog_flush();
 		dbg_delay_ms(4000);
 	}
 	chain_android();
