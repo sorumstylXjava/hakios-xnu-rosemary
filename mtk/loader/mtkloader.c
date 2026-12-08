@@ -4559,6 +4559,7 @@ void mtkloader_main(uint64_t dtb)
 		fbc.y = fbc.top = 0;
 		out("== mtkloader: GPU probe ==\n");
 		gpu_probe();
+		plog_flush();           /* the probe's lines must be in DRAM before Android runs */
 		dbg_delay_ms(4000);
 	}
 	chain_android();
