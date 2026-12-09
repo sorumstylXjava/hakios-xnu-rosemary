@@ -196,6 +196,22 @@ hakios_drm_surface(int fd, struct hakios_drm_surface *surface)
 	return 0;
 }
 
+/*
+ * The size pan_kmod_bo_import() would get from lseek(fd, 0, SEEK_END) on Linux. The surface is
+ * only described (kHakiosDescribe): no buffer is made here, and the one the import is about has
+ * already been made by drmPrimeFDToHandle(), which the caller runs first.
+ */
+uint64_t
+hakios_drm_surface_size(uint32_t surface)
+{
+	struct hakios_drm_surface request = { .surface = surface, .handle = HAKIOS_GPU_DESCRIBE };
+
+	if (call(HAKIOS_GPU_SURFACE, &request, sizeof(request)) != 0) {
+		return 0;
+	}
+	return request.size;
+}
+
 int
 drmPrimeFDToHandle(int fd, int surface, uint32_t *handle)
 {

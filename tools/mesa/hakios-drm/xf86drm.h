@@ -80,4 +80,11 @@ struct hakios_drm_surface {
 };
 int hakios_drm_surface(int fd, struct hakios_drm_surface *surface);
 
+/*
+ * How big the buffer for a surface is, asked without making one: what Linux's driver would answer
+ * lseek(fd, 0, SEEK_END) for a dma-buf. pan_kmod_bo_import() asks it here, since what it is given
+ * is a surface's ID and not a file descriptor. 0: the surface is not there.
+ */
+uint64_t hakios_drm_surface_size(uint32_t surface);
+
 #endif

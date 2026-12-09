@@ -39,6 +39,21 @@
     if (host_addr == MAP_FAILED) {
        mesa_loge("mmap(..., size=%zu, prot=%d, flags=0x%x) failed: %s",
                  size, prot, flags, strerror(errno));
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -176,7 +176,12 @@
+ 
+       p_atomic_inc(&bo->refcnt);
+    } else {
++#ifdef __APPLE__
++      /* fd is an IOSurface's ID here, not a dmabuf: its buffer's size comes from the driver */
++      size_t size = (size_t)hakios_drm_surface_size((uint32_t)fd);
++#else
+       size_t size = lseek(fd, 0, SEEK_END);
++#endif
+       if (size == 0 || size == (size_t)-1) {
+          mesa_loge("invalid dmabuf size");
+          goto err_close_handle;
 --- a/src/gallium/drivers/panfrost/pan_bo.c
 +++ b/src/gallium/drivers/panfrost/pan_bo.c
 @@ -355,10 +355,15 @@
