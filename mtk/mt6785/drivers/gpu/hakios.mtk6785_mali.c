@@ -8,9 +8,10 @@
  * sources (mtkloader/mtkmali6785.h):
  *
  *   1  the "mfg_sel" clock mux in topckgen, to the crystal (26 MHz, parent 0). That is the clock
- *      the block runs on out of reset and needs no PLL programmed. The faster mfgpll (270 MHz)
- *      is only safe once VGPU is known to be at its 612.5 mV OPP, and this brings the GPU up
- *      before anything here can read the PMIC, so the crystal is what it uses
+ *      the block runs on out of reset and needs no PLL programmed, and it is what the GPU runs
+ *      on unless boot-arg mali_mhz=<N> asks for more: then mfgpll is brought up (after the GPU
+ *      is powered and reset) and the mux moved to it at the fastest OPP the VGPU the preloader
+ *      left on allows (mtk_gpufreq_core.h's table; VGPU is read from the PMIC, not changed)
  *   2  the six power domains in the SPM: MFG_ASYNC (the bridge to the rest of the chip), MFG_TOP,
  *      and the four shader cores SHADER0..3. MFG_TOP has two SRAM banks, each core one. Once
  *      MFG_TOP is up the bus protection between the GPU block and the rest is released, in the
@@ -28,8 +29,8 @@
  * levels for 35 bits (the G52's), four for 48 (which this G76 may well report). Hard-coding the
  * G52's 35 bits would have the top-level index wrap on a GPU with more.
  *
- * The PMIC's two GPU rails, VGPU and VSRAM_GPU, are left on by the preloader; this does not touch
- * them. Afterwards the GPU stays powered, for what is to drive it next. sysctl kern.hakios.mali
+ * The PMIC's two GPU rails, VGPU and VSRAM_GPU, are left on by the preloader; this only reads VGPU,
+ * to choose an OPP, and changes neither rail. Afterwards the GPU stays powered, for what is to drive it next. sysctl kern.hakios.mali
  * says how far it got: 6 means every step above worked.
  */
 #include <kern/clock.h>
@@ -57,10 +58,59 @@ extern struct mali_made { uint64_t address, size; uint32_t asked, flags; } gMali
 #define MFGCFG_PHYS     0x13fbf000      /* mt6785.dts mfgcfg@13fbf000, not the MT6768's 0x13000000 */
 #define MALI_PHYS       0x13040000
 
+/*
+ * The clock above the crystal: MFGPLL. clk-mt6785.c registers it as
+ * PLL(APMIXED_MFGPLL, "mfgpll", 0x0250, 0x025C, BIT(0), PLL_AO, ...): CON0 0x250 (PLL_EN, bit 0),
+ * CON1 0x254 (SDM_PCW_CHG bit 31, POSDIV bits 26:24, SDM_PCW bits 21:0), PWR_CON0 0x25C
+ * (PLL_PWR_ON bit 0, PLL_ISO_EN bit 1). apmixed is mt6785.dts apmixed@1000c000.
+ */
+#define APMIXED_PHYS    0x1000c000
+#define MFGPLL_CON0     0x250
+#define MFGPLL_CON1     0x254
+#define MFGPLL_PWR_CON0 0x25C
+
+/*
+ * VGPU, to know which OPP is safe before the mux is moved. MT6359's buck_vgpu11
+ * (mt6359-regulator.c: 400000 uV at VOSEL 0, 6250 uV a step; mt6359-registers.h:
+ * PMIC_DA_VGPU11_VOSEL is BUCK_VGPU11_DBG0 0x15a6, mask 0x7f). Read only: the preloader leaves
+ * VGPU and VSRAM_GPU on, and this does not change either rail. The wrapper is the one the keys
+ * driver uses (hakios.mtk6785_keys.c, from the MT6785 vendor pwrap_hal.h).
+ */
+#define PWRAP_PHYS      0x1000d000
+#define PWRAP_WACS2_CMD     0xc20
+#define PWRAP_WACS2_RDATA   0xc24
+#define PWRAP_WACS2_VLDCLR  0xc28
+#define PWRAP_FSM(r)        (((r) >> 16) & 7u)
+#define PWRAP_FSM_IDLE      0
+#define PWRAP_FSM_WFVLDCLR  6
+#define PWRAP_SYS_IDLE2     (1u << 22)
+#define MT6359_VGPU11_DBG0  0x15a6      /* PMIC_DA_VGPU11_VOSEL: what the buck reports */
+#define MT6359_VGPU11_ELR0  0x15ac      /* PMIC_RG_BUCK_VGPU11_VOSEL: what was asked for */
+#define VGPU_MIN_UV         400000u
+#define VGPU_STEP_UV        6250u
+
+/*
+ * The GPU OPP table of MediaTek's own driver, mtk_gpufreq_core.h SEG_GPU_DVFS_FREQ0..40 and
+ * VOLT0..40. The top is 900 MHz; the voltages fall 625 (mV x 100) a step from 87500 at 900 MHz
+ * (SEG_GPU_DVFS_VOLT0) to 62500 at 320 MHz (VOLT40), so the voltage of entry n is
+ * 87500 - n * 625. boot-arg mali_mhz=<N> is the most the run may use; 0 leaves the crystal.
+ */
+static const uint32_t gpu_freq_khz[] = {
+	900000, 897000, 892000, 888000, 884000, 880000, 875000, 871000, 867000, 862000,
+	858000, 854000, 850000, 835000, 821000, 806000, 792000, 778000, 763000, 749000,
+	735000, 720000, 706000, 691000, 677000, 663000, 648000, 634000, 620000, 595000,
+	570000, 545000, 520000, 495000, 470000, 445000, 420000, 395000, 370000, 345000,
+	320000,
+};
+#define GPU_OPP_COUNT   (sizeof(gpu_freq_khz) / sizeof(gpu_freq_khz[0]))
+#define GPU_OPP_MV1000  87500u          /* SEG_GPU_DVFS_VOLT0: mV x 100 at 900 MHz */
+#define GPU_OPP_STEP    625u            /* mV x 100 between the table's entries */
+
 SYSCTL_DECL(_kern_hakios);
 
-static vm_offset_t topckgen, infracfg, spm, mfgcfg, mali;
+static vm_offset_t topckgen, infracfg, spm, mfgcfg, mali, pwrap;
 static uint32_t reached, gpu_id, shader_mask;
+static uint32_t mali_max_mhz;           /* boot-arg mali_mhz: the most the GPU may run at; 0: the crystal */
 
 SYSCTL_UINT(_kern_hakios, OID_AUTO, mali, CTLFLAG_RD | CTLFLAG_LOCKED, &reached, 0,
     "how far the Mali came up: 6 is a job run through page tables");
@@ -620,6 +670,147 @@ first_jobs(void)
 	return done;
 }
 
+/* ---- the PMIC's word for VGPU, and the clock that word allows ---- */
+
+/* The wrapper's own channel, as hakios.mtk6785_keys.c has it (measured on this SoC). */
+static bool
+mali_pwrap_wait_fsm(uint32_t state)
+{
+	for (uint32_t spin = 0; spin < 100000; spin++) {
+		if (PWRAP_FSM(rd(pwrap, PWRAP_WACS2_RDATA)) == state) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+mali_pwrap_wait_idle(void)
+{
+	for (uint32_t spin = 0; spin < 100000; spin++) {
+		uint32_t state = rd(pwrap, PWRAP_WACS2_RDATA);
+
+		if (PWRAP_FSM(state) == PWRAP_FSM_IDLE && (state & PWRAP_SYS_IDLE2) != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+mali_pmic_read(uint32_t reg, uint32_t *value)
+{
+	if (!mali_pwrap_wait_idle()) {
+		return false;
+	}
+	wr(pwrap, PWRAP_WACS2_CMD, (reg >> 1) << 16);
+	if (!mali_pwrap_wait_fsm(PWRAP_FSM_WFVLDCLR)) {
+		return false;
+	}
+	*value = rd(pwrap, PWRAP_WACS2_RDATA) & 0xffff;
+	wr(pwrap, PWRAP_WACS2_VLDCLR, 1);
+	return true;
+}
+
+/*
+ * What VGPU is now, in uV: the lower of what the buck reports (DA VOSEL, DBG0) and what was asked
+ * for (RG VOSEL, ELR0), which is what the preloader left on. The DA is read twice: the wrapper is
+ * shared with the keys driver, and a read that lands in somebody else's transaction is not a
+ * voltage. Either read failing, or the two not agreeing, leaves the crystal in place.
+ */
+static bool
+mali_vgpu_uv(uint32_t *uv)
+{
+	uint32_t dbg0, elr0, again, vsel;
+
+	if (pwrap == 0 || !mali_pmic_read(MT6359_VGPU11_DBG0, &dbg0) ||
+	    !mali_pmic_read(MT6359_VGPU11_ELR0, &elr0) ||
+	    !mali_pmic_read(MT6359_VGPU11_DBG0, &again) || dbg0 != again) {
+		return false;
+	}
+	vsel = (dbg0 & 0x7fu) < (elr0 & 0x7fu) ? (dbg0 & 0x7fu) : (elr0 & 0x7fu);
+	*uv = VGPU_MIN_UV + vsel * VGPU_STEP_UV;
+	return true;
+}
+
+/*
+ * mfg_sel to one parent: parent 0 clk26m, 1 mfgpll_ck, 2 univpll_d3, 3 mainpll_d5
+ * (clk-mt6785.c mfg_parents). CK_CFG_3 0x50, CLR 0x54? -- the write-1-to-clear is 0x58, the
+ * write-1-to-set 0x54, the update bit 0x004 bit 14 (the sequence already in mali_up()).
+ */
+static void
+mali_mfg_mux(uint32_t parent)
+{
+	wr(topckgen, 0x58, 3u << 16);           /* clear the parent field */
+	wr(topckgen, 0x54, parent << 16);       /* set it */
+	wr(topckgen, 0x004, 1u << 14);          /* latch */
+	delay(10);
+}
+
+/*
+ * Move the GPU from the crystal to mfgpll at the fastest OPP VGPU already allows. The rails are
+ * not changed: the preloader leaves VGPU and VSRAM_GPU on, and this only reads VGPU. MediaTek's
+ * driver parks the mux on mainpll_d5 while MFGPLL's output changes, then moves back
+ * (mtk_gpufreq_core.c __mt_gpufreq_clock_switch); the PLL is brought out of reset the way
+ * clk-pll.c mtk_pll_prepare() does it. No boot-arg mali_mhz: nothing here runs.
+ */
+static void
+mali_raise_clock(void)
+{
+	uint32_t uv = 0, idx = GPU_OPP_COUNT, posdiv, dds, con1, cfg3;
+	vm_offset_t apmixed;
+
+	if (mali_max_mhz == 0) {
+		printf("mali: mali_mhz not given; the GPU stays on the crystal (26 MHz)\n");
+		return;
+	}
+	if (!mali_vgpu_uv(&uv)) {
+		printf("mali: VGPU could not be read; the GPU stays on the crystal (26 MHz)\n");
+		return;
+	}
+	for (uint32_t i = 0; i < GPU_OPP_COUNT; i++) {
+		uint32_t volt_uv = (GPU_OPP_MV1000 - i * GPU_OPP_STEP) * 10u;
+
+		if (gpu_freq_khz[i] <= mali_max_mhz * 1000u && volt_uv <= uv) {
+			idx = i;
+			break;                  /* the table runs from the fastest entry down */
+		}
+	}
+	if (idx == GPU_OPP_COUNT) {
+		printf("mali: VGPU %u mV is below every OPP; the GPU stays on the crystal (26 MHz)\n", uv / 1000);
+		return;
+	}
+	apmixed = ml_io_map(APMIXED_PHYS, 0x1000);
+	if (apmixed == 0) {
+		printf("mali: apmixed did not map; the GPU stays on the crystal (26 MHz)\n");
+		return;
+	}
+	/*
+	 * Park first, then give MFGPLL its frequency and bring it up, then move the GPU to it:
+	 * mainpll_d5 (218.4 MHz) is already running and is MediaTek's parking parent.
+	 */
+	mali_mfg_mux(3);
+	posdiv = gpu_freq_khz[idx] < 375000u ? 3u : 2u;    /* /8 below 375 MHz, /4 above */
+	dds = (((gpu_freq_khz[idx] / 100u * (1u << posdiv)) << 14) / 26u + 5u) / 10u;
+	con1 = 0x80000000u | (posdiv << 24) | (dds & 0x3fffffu);
+	wr(apmixed, MFGPLL_CON1, con1);
+	wr(apmixed, MFGPLL_PWR_CON0, rd(apmixed, MFGPLL_PWR_CON0) | 1u);   /* PLL_PWR_ON */
+	delay(1);
+	wr(apmixed, MFGPLL_PWR_CON0, rd(apmixed, MFGPLL_PWR_CON0) & ~2u);  /* PLL_ISO_EN off */
+	delay(1);
+	wr(apmixed, MFGPLL_CON0, rd(apmixed, MFGPLL_CON0) | 1u);           /* PLL_EN */
+	delay(20);
+	mali_mfg_mux(1);
+	cfg3 = rd(topckgen, 0x50);
+	if (((cfg3 >> 16) & 3u) != 1u) {
+		mali_mfg_mux(0);                /* the PLL is not what the GPU runs on: back to the crystal */
+		printf("mali: mfg_sel did not take the PLL (CLK_CFG_3 %#x); back on the crystal (26 MHz)\n", cfg3);
+		return;
+	}
+	printf("mali: mfgpll %u MHz (VGPU %u mV, OPP %u, MFGPLL_CON1 %#x), mfg_sel %u\n",
+	    gpu_freq_khz[idx] / 1000, uv / 1000, idx, con1, (cfg3 >> 16) & 3u);
+}
+
 static void
 mali_up(void)
 {
@@ -628,6 +819,7 @@ mali_up(void)
 	topckgen = ml_io_map(TOPCKGEN_PHYS, 0x1000);
 	infracfg = ml_io_map(INFRACFG_PHYS, 0x1000);
 	spm = ml_io_map(SPM_PHYS, 0x1000);
+	pwrap = ml_io_map(PWRAP_PHYS, 0x1000);
 	if (topckgen == 0 || infracfg == 0 || spm == 0) {
 		printf("mali: topckgen/infracfg/SPM did not map\n");
 		return;
@@ -737,6 +929,8 @@ mali_up(void)
 	reached = 4;
 	printf("mali: GPU_ID %#x (Mali-G76 r%up%u), shader cores %#x, tiler %#x, L2 %#x: all powered\n", gpu_id,
 	    (gpu_id >> 12) & 0xf, (gpu_id >> 4) & 0xff, shaders, tiler, l2);
+	/* the clock above the crystal, at the fastest OPP VGPU already allows (boot-arg mali_mhz) */
+	mali_raise_clock();
 
 	/* 5: something for it to do */
 	switch (first_jobs()) {
@@ -1329,6 +1523,8 @@ hakios_mali_init(void)
 
 	(void)PE_parse_boot_argn("mali_fastmap", &mali_fastmap, sizeof(mali_fastmap));
 	(void)PE_parse_boot_argn("mali_trace", &mali_trace, sizeof(mali_trace));
+	/* mali_mhz=<N>: the most the GPU may run at (an entry of mtk_gpufreq_core.h's table); 0: the crystal */
+	(void)PE_parse_boot_argn("mali_mhz", &mali_max_mhz, sizeof(mali_max_mhz));
 	if (!PE_parse_boot_argn("mali", &on, sizeof(on)) || on == 0) {
 		return;
 	}
