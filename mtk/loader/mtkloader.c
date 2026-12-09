@@ -1853,8 +1853,12 @@ void xnu_returned(uint64_t log_pa, uint64_t len, uint64_t reason, uint64_t code,
 		__asm__ volatile("wfe");
 	}
 #else
-	dbg_delay_ms(20000);
-	reset_board();
+	/*
+	 * Android, not a reset: a reset boots this image again and a crash at the same place turns
+	 * the phone into a loop through LK. The image carries the Android kernel, so chain it.
+	 */
+	dbg_delay_ms(2000);
+	chain_android();
 #endif
 }
 

@@ -246,6 +246,19 @@ static int (*orig_function_supported)(void *context);
  * address it touched and where it was, both as they would be in the shared cache as built, which
  * "ipsw dyld a2s" turns into a name. Then the signal is let through to kill the process as before.
  */
+/* Which image and function an address is in: the symbol a crash report would name. */
+static void
+say_where(const char *which, uintptr_t address)
+{
+	Dl_info info;
+
+	if (address != 0 && dladdr((void *)address, &info) != 0 && info.dli_fname != NULL) {
+		say("hakios:   %s %#lx: %s + %#lx %s\n", which, address, info.dli_fname,
+		    (unsigned long)(address - (uintptr_t)info.dli_fbase),
+		    info.dli_sname != NULL ? info.dli_sname : "");
+	}
+}
+
 static void
 say_the_fault(int signal_number, siginfo_t *info, void *context_in)
 {
@@ -272,10 +285,13 @@ say_the_fault(int signal_number, siginfo_t *info, void *context_in)
 			break;
 		}
 		used += (size_t)snprintf(frames + used, sizeof(frames) - used, " %#lx", ret - slide);
+		say_where("frame", ret);
 		fp = next > fp ? next : 0;      /* the chain only ever goes up the stack */
 	}
 	say("hakios: signal %d at %p, pc %#lx, lr %#lx, called from%s (unslid)\n", signal_number,
 	    info != NULL ? info->si_addr : NULL, pc - slide, lr - slide, frames);
+	say_where("pc", pc);
+	say_where("lr", lr);
 	signal(signal_number, SIG_DFL);
 	raise(signal_number);
 }

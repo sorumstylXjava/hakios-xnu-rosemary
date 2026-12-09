@@ -8,6 +8,7 @@
  * thread's, a context taken away again, and a name for the log. A library with another way to
  * its contexts gets another file like this one.
  */
+#include <dlfcn.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -103,6 +104,15 @@ hakios_gl_surface_texture(struct hakios_gl *gl, uint32_t surface)
 
 		asked = 1;
 		image_target = (void (*)(unsigned, void *))OSMesaGetProcAddress("glEGLImageTargetTexture2DOES");
+		/*
+		 * OSMesaGetProcAddress answers with a dispatch stub even for an entry the library was
+		 * not built with (this OSMesa has no GL_OES_EGL_image entry point): calling the stub
+		 * dereferences a null table slot and the window server dies. Only call one that is
+		 * really exported; without it eagl copies the surface instead.
+		 */
+		if (image_target != NULL && dlsym(RTLD_DEFAULT, "glEGLImageTargetTexture2DOES") == NULL) {
+			image_target = NULL;
+		}
 		software = renderer == NULL || strstr(renderer, "softpipe") != NULL || strstr(renderer, "llvmpipe") != NULL;
 	}
 	if (image_target == NULL || software) {
