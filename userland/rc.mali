@@ -1,0 +1,4 @@
+# One-off: the Mali service HakiosMali asked from user space (src/mali_test.c). Run by init
+# after its checks, before launchd: no window server is up, but the kernel's Mali driver has
+# already started the service (mali=1), which is all this needs. The machine halts afterwards.
+/redwood/bin/mali_test

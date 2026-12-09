@@ -1,0 +1,5 @@
+# Commands run by the launchd job com.hakios.demo (see com.hakios.demo.plist).
+# The Mali service HakiosMali from user space, before Mesa (src/mali_test.c): every panfrost
+# parameter, a buffer made and read back, and a thousand buffers made and given back. Needs the
+# kernel up with mali=1 (the service is there before the first program runs, or not at all).
+/redwood/bin/mali_test
