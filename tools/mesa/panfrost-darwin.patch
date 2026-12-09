@@ -59,10 +59,24 @@
  }
 --- a/src/gallium/targets/osmesa/osmesa_target.c
 +++ b/src/gallium/targets/osmesa/osmesa_target.c
-@@ -67,6 +67,43 @@
+@@ -67,6 +67,57 @@
  }
  #endif
  
++/*
++ * GL_OES_EGL_image's one entry point, which this library's mapi table does not generate
++ * (glapi_mapi_tmp.h has no EGLImageTargetTexture2DOES). CoreAnimation asks OSMesa for it by
++ * name and the stub it gets back dereferences a null dispatch slot; this wrapper is the real
++ * function, reachable with dlsym, and it goes to the frontend's get_egl_image as intended.
++ */
++extern void _mesa_EGLImageTargetTexture2DOES(unsigned target, void *image);
++__attribute__((visibility("default")))
++void
++glEGLImageTargetTexture2DOES(unsigned target, void *image)
++{
++   _mesa_EGLImageTargetTexture2DOES(target, image);
++}
++
 +#ifdef GALLIUM_PANFROST
 +#include "panfrost/drm/panfrost_drm_public.h"
 +#include "util/driconf.h"
@@ -103,7 +117,7 @@
  
  struct pipe_resource *
  osmesa_surface_resource(struct pipe_screen *screen, uint32_t surface);
-@@ -79,7 +116,7 @@
+@@ -79,7 +130,7 @@
  struct pipe_resource *
  osmesa_surface_resource(struct pipe_screen *screen, uint32_t surface)
  {
@@ -112,7 +126,7 @@
     struct hakios_drm_surface s = { .surface = surface };
     struct pipe_resource templ = {
        .target = PIPE_TEXTURE_2D,
-@@ -118,7 +155,7 @@
+@@ -118,7 +169,7 @@
     struct sw_winsys *winsys;
     struct pipe_screen *screen;
  

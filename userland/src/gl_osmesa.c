@@ -103,14 +103,19 @@ hakios_gl_surface_texture(struct hakios_gl *gl, uint32_t surface)
 		const char *renderer = (const char *)glGetString(GL_RENDERER);
 
 		asked = 1;
-		image_target = (void (*)(unsigned, void *))OSMesaGetProcAddress("glEGLImageTargetTexture2DOES");
 		/*
-		 * OSMesaGetProcAddress answers with a dispatch stub even for an entry the library was
-		 * not built with (this OSMesa has no GL_OES_EGL_image entry point): calling the stub
-		 * dereferences a null table slot and the window server dies. Only call one that is
-		 * really exported; without it eagl copies the surface instead.
+		 * The library exports a wrapper of its own (osmesa_target.c); OSMesaGetProcAddress's
+		 * stub for this entry dereferences a null dispatch slot (glapi_mapi_tmp.h has no
+		 * EGLImageTargetTexture2DOES), so the wrapper is looked up directly. Without it eagl
+		 * copies the surface.
 		 */
-		if (image_target != NULL && dlsym(RTLD_DEFAULT, "glEGLImageTargetTexture2DOES") == NULL) {
+		image_target = (void (*)(unsigned, void *))dlsym(RTLD_DEFAULT, "glEGLImageTargetTexture2DOES");
+		/*
+		 * The wrapper exists, but what it reaches still dereferences a null dispatch slot on
+		 * this Mesa (the panfrost import of an IOSurface is not finished): off unless asked
+		 * for, with boot-arg glenv=HAKIOS_EGL_IMAGE=1. eagl copies the surface otherwise.
+		 */
+		if (getenv("HAKIOS_EGL_IMAGE") == NULL) {
 			image_target = NULL;
 		}
 		software = renderer == NULL || strstr(renderer, "softpipe") != NULL || strstr(renderer, "llvmpipe") != NULL;
