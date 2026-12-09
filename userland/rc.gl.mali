@@ -1,0 +1,5 @@
+# One-off: the Mali through Mesa's panfrost (src/gl_test.c), then the service test (src/mali_test.c)
+# whose final sleep keeps the machine alive long enough for the loader's watcher to save the log
+# and return to Android.
+/redwood/bin/gl_test 8
+/redwood/bin/mali_test

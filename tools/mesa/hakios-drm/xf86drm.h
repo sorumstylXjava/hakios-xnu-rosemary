@@ -45,9 +45,16 @@ int drmGetCap(int fd, uint64_t capability, uint64_t *value);
  */
 int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd);
 int drmPrimeFDToHandle(int fd, int surface, uint32_t *handle);
+int drmCloseBufferHandle(int fd, uint32_t handle);
 int drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle);
 int drmSyncobjDestroy(int fd, uint32_t handle);
 int drmSyncobjReset(int fd, const uint32_t *handles, uint32_t count);
+int drmSyncobjWait(int fd, const uint32_t *handles, unsigned count, int64_t timeout_nsec,
+    unsigned flags, uint32_t *first_signaled);
+int drmSyncobjTimelineWait(int fd, const uint32_t *handles, const uint64_t *points,
+    unsigned count, int64_t timeout_nsec, unsigned flags, uint32_t *first_signaled);
+int drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point, uint32_t src_handle,
+    uint64_t src_point, uint32_t flags);
 int drmSyncobjFDToHandle(int fd, int obj_fd, uint32_t *handle);
 int drmSyncobjHandleToFD(int fd, uint32_t handle, int *obj_fd);
 int drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd);
