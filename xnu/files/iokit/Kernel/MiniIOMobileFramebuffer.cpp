@@ -336,6 +336,8 @@ public:
 	 * scanout (OVL0 layer 0) pointed at the finished one -- see flipStart() */
 	bool            fFlip;
 	unsigned        fFront;                 /* which of the two the panel shows */
+	unsigned        fFlipLayer;             /* which OVL0 layer LK's picture is in */
+	IOBufferMemoryDescriptor *fFlipMem;      /* the second picture, ours, physically contiguous */
 	uint8_t *       fFlipVA[2];             /* each, where the frame drawn into it starts */
 	uint32_t        fFlipPA[2];             /* each, the address OVL0 is given */
 	volatile uint32_t * fOvl;
@@ -518,7 +520,7 @@ IOMobileFramebuffer::publishModes(void)
 #define FLIP_LK_FB_SIZE         0x30000000ULL           /* 768 MB window */
 #elif defined(HAKIOS_MTK6785_UFS) || defined(HAKIOS_MTK6785_KEYS)
 #define FLIP_OVL0               0x14008000ULL           /* MT6785: disp_ovl0@14008000 (rosemary.dts/mt6785.dts) */
-#define FLIP_LK_FB_BASE         0x7e605000ULL           /* LK framebuffer, chosen/videolfb-fb_base_l */
+#define FLIP_LK_FB_BASE         0x7bd20000ULL           /* LK's live framebuffer (measured: OVL0 and disp_hal) */
 #define FLIP_LK_FB_SIZE         0x17e8000ULL            /* chosen/videolfb-vramSize */
 #else
 #define FLIP_OVL0               0x1400b000ULL           /* MT6768: OVL0_BASE */
@@ -526,6 +528,7 @@ IOMobileFramebuffer::publishModes(void)
 #define FLIP_LK_FB_SIZE         0x1050000ULL
 #endif
 #define FLIP_OVL_L0_ADDR        0xf40
+#define FLIP_OVL_L1_ADDR        0xf60
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 static TUNABLE(uint32_t, gFlipOn, "fb_flip", 0);
@@ -540,25 +543,45 @@ IOMobileFramebuffer::flipStart(void)
 	if (!gFlipOn) {
 		return;
 	}
+	fFlipMem = NULL;
 	fOvl = (volatile uint32_t *) ml_io_map(FLIP_OVL0, PAGE_SIZE);
-	scanned = fOvl != NULL ? fOvl[FLIP_OVL_L0_ADDR / 4] : 0;
+	uint32_t l0 = fOvl != NULL ? fOvl[FLIP_OVL_L0_ADDR / 4] : 0;
+	uint32_t l1 = fOvl != NULL ? fOvl[FLIP_OVL_L1_ADDR / 4] : 0;
+	int layer = l0 == (uint32_t) vinfo.v_physaddr ? 0 : l1 == (uint32_t) vinfo.v_physaddr ? 1 : -1;
+	scanned = layer == 1 ? l1 : l0;
 	picture = (picture + PAGE_SIZE - 1) & ~(uint64_t) (PAGE_SIZE - 1);
-	if (scanned != (uint32_t) vinfo.v_physaddr || scanned < FLIP_LK_FB_BASE ||
-	    scanned + 2 * picture > FLIP_LK_FB_BASE + FLIP_LK_FB_SIZE) {
-		IOLog("MiniIOMobileFramebuffer: fb_flip: OVL0 reads %#x, the console's framebuffer is at %#llx: "
-		    "not flipping\n", scanned, (unsigned long long) vinfo.v_physaddr);
+	if (layer < 0 || scanned < FLIP_LK_FB_BASE || picture > FLIP_LK_FB_SIZE ||
+	    scanned + picture > 0x80000000ULL) {
+		IOLog("MiniIOMobileFramebuffer: fb_flip: OVL0 L0 %#x L1 %#x, console %#llx, scanned %#x, picture %llu, "
+		    "base %#llx size %#llx: not flipping\n", l0, l1, (unsigned long long) vinfo.v_physaddr, scanned,
+		    (unsigned long long) picture, (unsigned long long) FLIP_LK_FB_BASE,
+		    (unsigned long long) FLIP_LK_FB_SIZE);
 		return;
 	}
-	second = ml_io_map_wcomb(scanned + picture, (vm_size_t) picture);
-	if (second == 0) {
-		IOLog("MiniIOMobileFramebuffer: fb_flip: the second picture could not be mapped\n");
+	/*
+	 * The second picture is ours, not the LK framebuffer's spare bytes: CoreAnimation draws
+	 * into it and OVL0 scans it while the first is on the panel.  A physically contiguous
+	 * buffer is what the display engine needs, and allocating it here keeps the flip from
+	 * mapping a range of low DRAM that may belong to something else (that panicked at
+	 * flipStart on 2026-12-10).
+	 */
+	fFlipMem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, (vm_size_t) picture, PAGE_SIZE);
+	IOByteCount segment = 0;
+	IOPhysicalAddress physical = fFlipMem != NULL ? fFlipMem->getPhysicalSegment(0, &segment, kIOMemoryMapperNone) : 0;
+	second = fFlipMem != NULL ? (vm_offset_t) fFlipMem->getBytesNoCopy() : 0;
+	if (second == 0 || physical == 0 || segment < picture) {
+		IOLog("MiniIOMobileFramebuffer: fb_flip: no contiguous second picture (%llu bytes, segment %llu)\n",
+		    (unsigned long long) picture, (unsigned long long) segment);
+		OSSafeReleaseNULL(fFlipMem);
 		return;
 	}
 	memcpy((void *) second, (const void *) vinfo.v_baseaddr, (size_t) picture);
+	fFlipLayer = (unsigned) layer;
 	fFlipVA[0] = fBase;
 	fFlipVA[1] = (uint8_t *) second + offset;
 	fFlipPA[0] = scanned;
-	fFlipPA[1] = (uint32_t) (scanned + picture);
+	fFlipPA[1] = (uint32_t) physical;
 	fFront = 0;
 	fFlip = true;
 	hakios_keep("MiniIOMobileFramebuffer: fb_flip: two pictures, at %#x and %#x", fFlipPA[0], fFlipPA[1]);
@@ -1521,7 +1544,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	if (fFlip) {
 		fFront ^= 1;
-		fOvl[FLIP_OVL_L0_ADDR / 4] = fFlipPA[fFront];
+		fOvl[(fFlipLayer ? FLIP_OVL_L1_ADDR : FLIP_OVL_L0_ADDR) / 4] = fFlipPA[fFront];
 		__builtin_arm_dsb(0xf);
 	}
 	drawn = mach_absolute_time();

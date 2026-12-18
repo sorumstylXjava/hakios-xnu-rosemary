@@ -77,8 +77,12 @@ cam_sensor	k
 cam_settle	k
 cam_shutter	k
 cam_vblank	k
+carrier_apn	k
 cc_fade	u
+cellular	k
+connsys_emi_pa	k
 connsys_step	k
+consys_fw_pa	k
 cpufreq	k
 cpuload	k
 cpumask	l
@@ -88,7 +92,6 @@ ddr_rest	k
 ddr_vote	k
 display_probe	k
 emmc_root	k
-ufs_root	k
 epoch	k
 fb_beat	k
 fb_diff	k
@@ -162,6 +165,7 @@ mali	k
 mali_fastmap	k
 mali_mhz	k
 mali_trace	k
+mali_volt	k
 membench	k
 metal	ku
 mic	k
@@ -213,7 +217,15 @@ modem_sim_switch_off	k
 modem_step	k
 modem_wait	k
 modem_wda_off	k
+mtk_battery_probe	k
+mtk_charger_probe	k
+mtk_connsys_ap_cycle	k
+mtk_connsys_probe	k
 mtk_cpufreq	k
+mtk_emi	k
+mtk_wifi_power	k
+mtk_wifi_rompatch	k
+mtk_wifi_wmt	k
 net_names	k
 net_trace	k
 pmic	k
@@ -280,10 +292,12 @@ touch_lat	ku
 touch_poll_us	k
 touch_rate	k
 touch_spi_hz	k
+touch_test	k
 touchscreen	k
 ufs	l
 ufs_bench	k
 ufs_check	k
+ufs_lun	k
 ufs_native	kl
 ufs_native_bench	k
 ufs_native_buffer	k
@@ -292,7 +306,9 @@ ufs_native_hang	k
 ufs_native_leave	k
 ufs_native_slots	k
 ufs_native_spin	k
+ufs_part	k
 ufs_probe	l
+ufs_root	k
 ufs_shared_pa	k
 ufs_write	kl
 ustacks	k

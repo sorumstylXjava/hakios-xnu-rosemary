@@ -41,6 +41,7 @@ in_image(const char *path)
 static int flash_root_mode;
 
 static void check(int ok, const char *what);
+static void test_disk(void);
 
 /* dst = a + b + c (each call's result only until the next) */
 static const char *
@@ -266,8 +267,90 @@ flash_root(const char *dev)
 	 */
 	mount_cryptex("OS", ",c=1", devpath);
 	mount_cryptex("App", ",c=2", devpath);
+	test_disk();
 	check(bind_dir("/private/preboot/redwood", "/redwood"), "this image back on /redwood");
 	flash_root_mode = 1;
+}
+
+/*
+ * How fast the phone's flash gives its bytes, from the one file every application reads at launch:
+ * the dyld shared cache in the OS cryptex. Sequential (what a cache or a big library is read with)
+ * and scattered 4 KB (what APFS metadata and a launch's page-ins are made of); a launch that takes
+ * tens of seconds is told apart from one that waits for something else by these two numbers.
+ */
+#define DISK_BENCH_MB   32
+#define DISK_BENCH_READS 2000
+
+static void
+test_disk(void)
+{
+	static unsigned char buf[1 << 20];
+	static const char *const scattered[] = {
+		"/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.11",
+		"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.11",
+	};
+	static const char *const sequential[] = {
+		"/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.19",
+		"/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.19",
+	};
+	const char *path = NULL;
+	struct timeval before, after;
+	unsigned long long bytes = 0, us, size, off;
+	int fd = -1;
+
+	printf("\n-- the flash --\n");
+	for (unsigned i = 0; i < sizeof(scattered) / sizeof(scattered[0]) && fd < 0; i++) {
+		if ((fd = open(scattered[i], O_RDONLY, 0)) >= 0) {
+			path = scattered[i];
+		}
+	}
+	if (fd < 0) {
+		printf("  no dyld subcache to read\n");
+		check(0, "the flash gives its bytes");
+		return;
+	}
+	size = (unsigned long long)lseek(fd, 0, SEEK_END);
+	gettimeofday(&before, NULL);
+	for (unsigned i = 0; size > 4096 && i < DISK_BENCH_READS; i++) {
+		off = (unsigned long long)i * 7919ull % (size - 4096) & ~4095ull;
+		if (lseek(fd, (off_t)off, SEEK_SET) < 0 || read(fd, buf, 4096) != 4096) {
+			break;
+		}
+		bytes += 4096;
+	}
+	gettimeofday(&after, NULL);
+	us = (unsigned long long)(after.tv_sec - before.tv_sec) * 1000000ull +
+	    (unsigned long long)(after.tv_usec - before.tv_usec);
+	printf("  %llu reads of 4 KB from %s in %llu ms: %llu us a read, %llu KB/s\n", bytes >> 12, path, us / 1000,
+	    bytes > 0 ? us / (bytes >> 12) : 0, us != 0 ? bytes * 1000ull / us >> 10 : 0);
+	check(bytes != 0, "the flash gives its bytes");
+	close(fd);
+	fd = -1;
+	for (unsigned i = 0; i < sizeof(sequential) / sizeof(sequential[0]) && fd < 0; i++) {
+		if ((fd = open(sequential[i], O_RDONLY, 0)) >= 0) {
+			path = sequential[i];
+		}
+	}
+	if (fd < 0) {
+		printf("  no dyld subcache to read in a row\n");
+		return;
+	}
+	bytes = 0;
+	gettimeofday(&before, NULL);
+	for (unsigned i = 0; i < DISK_BENCH_MB; i++) {
+		ssize_t n = read(fd, buf, sizeof(buf));
+
+		if (n <= 0) {
+			break;
+		}
+		bytes += (unsigned long long)n;
+	}
+	gettimeofday(&after, NULL);
+	us = (unsigned long long)(after.tv_sec - before.tv_sec) * 1000000ull +
+	    (unsigned long long)(after.tv_usec - before.tv_usec);
+	printf("  %llu MB of %s in %llu ms: %llu KB/s sequential, 1 MB at a time\n", bytes >> 20, path, us / 1000,
+	    us != 0 ? bytes * 1000ull / us >> 10 : 0);
+	close(fd);
 }
 
 static void

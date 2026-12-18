@@ -51,6 +51,7 @@ def found(d):
 
 
 FILES = {
+    ".gitignore": "/mtk/generated/\n",
     # kernel: the direct forms, in the old place (xnu/files) and the new one (drivers/)
     "drivers/gpu/hakios.adreno.c": 'void f(void) { PE_parse_boot_argn("k_direct", &v, sizeof(v)); PE_parse_boot_arg_str("k_string", b, 8); }\n',
     "drivers/gpu/hakios.gpu.cpp": 'static TUNABLE(uint32_t, gOnTheBeat, "k_tunable", 1);\nstatic TUNABLE_WRITEABLE(uint32_t, gW, "k_writeable", 0);\n',
@@ -101,10 +102,18 @@ try:
     open(os.path.join(d, "configs", "boot-args.lst"), "w", newline="\n").write(run(d, "--lst").stdout)
     open(os.path.join(d, "configs", "symbols.tsv"), "w", newline="\n").write(run(d, "--symbols").stdout)
     check("--check: current files -> passes", run(d, "--check").returncode == 0, run(d, "--check").stdout)
-    open(os.path.join(d, "xnu", "files", "bsd", "dev", "hakios.adreno.c"), "a").write('void more(void) { PE_parse_boot_argn("a_new_one", &v, 4); }\n')
-    subprocess.run(["git", "-C", d, "add", "-A"], check=True, capture_output=True)
+    for path, name in (("mtk/mt6785/drivers/wifi/hakios.mtk6785_connsys.c", "mtk_connsys_ap_cycle"),
+                       ("mtk/generated/local.c", "not_k_generated"), ("scratch/local.c", "not_k_scratch")):
+        path = os.path.join(d, path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "w", encoding="utf-8").write('void more(void) { PE_parse_boot_argn("%s", &v, 4); }\n' % name)
+    got = found(d)
+    check("an unstaged MT6785 driver is scanned", got.get("mtk_connsys_ap_cycle") == "k", got)
+    check("ignored and out-of-tree code are not scanned", "not_k_generated" not in got and "not_k_scratch" not in got, got)
+    symbols = {l.split("\t")[2]: l.split("\t") for l in run(d, "--symbols").stdout.splitlines()}
+    check("an MT6785 CONNSYS boot-arg is grouped under Wi-Fi", symbols.get("mtk_connsys_ap_cycle", [None] * 4)[3] == "Wi-Fi")
     r = run(d, "--check")
-    check("--check: a driver adds an argument -> the catalogue is out of date, fails", r.returncode != 0 and "out of date" in r.stdout, r.stdout)
+    check("--check: an unstaged driver adds an argument -> the catalogue is out of date, fails", r.returncode != 0 and "out of date" in r.stdout, r.stdout)
     os.makedirs(os.path.join(d, "tools"), exist_ok=True)
     open(os.path.join(d, "tools", "hakios-config.py"), "w").write('SYMBOLS = [\n    ("GHOST", "bool", "nobody_reads_this", "x", None, None),\n]\n')
     subprocess.run(["git", "-C", d, "add", "-A"], check=True, capture_output=True)

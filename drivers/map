@@ -61,6 +61,12 @@ net      bsd/dev/hakios.virtio_net.c
 core     bsd/dev/hakios.version.c
 core     bsd/dev/hakios.platform.c
 core     bsd/dev/hakios.stubs.c
+core     bsd/dev/hakios.mtk6785.h
+core     bsd/dev/hakios.mtk6785_connsys_power.h
+core     bsd/dev/hakios.mtk6785_emi.h
+core     bsd/dev/hakios.mtk6785_rompatch.h
+core     bsd/dev/hakios.mtk6785_wmt.h
+core     bsd/dev/hakios.mtk6785_wlan.h
 core     iokit/Kernel/hakios.stubs.cpp
 core    bsd/dev/hakios.socinfo.c
 power   bsd/dev/hakios.thermal.c

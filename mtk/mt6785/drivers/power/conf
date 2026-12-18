@@ -1,0 +1,6 @@
+driver MTK6785_PMIC
+	file    bsd/dev/hakios.mtk6785_pmic.c
+	file    bsd/dev/hakios.mtk6785_wacs2.c
+	default n
+	help    serialized read-only MT6359 WACS2 access for the power key and Mali. mtk_battery_probe=1
+	help    samples BATON once at boot if the detector is already enabled and its data is valid.

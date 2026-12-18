@@ -14,8 +14,8 @@ Why it exists. The kernel of this port is configured on its command line, and ev
 arguments: 194 in the kernel's files, 14 in the loader, 26 in user space. A handful of them are stable switches
 that tools/hakios-config.py describes (CONFIG_GPU, CONFIG_WIFI ...). The rest are the knobs of bring-up: a driver's
 steps, pauses, traces, test modes. Nobody can keep a hand-written list of two hundred of them true, so this finds
-them in the source: a name that a driver reads is in the catalogue, one that nobody reads is not, and the check
-fails the build when the two files disagree with the code. It says WHICH driver reads an argument and WHERE; what
+them in the working source (including new files not ignored by Git): a name that a driver reads is in the catalogue,
+one that nobody reads is not, and the check fails when the catalogue disagrees with the code. It says WHICH driver reads an argument and WHERE; what
 an argument means is in the head of that file, and for the stable ones in tools/hakios-config.py (`help SYMBOL`).
 
 What is looked for:
@@ -34,6 +34,9 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+KERNEL_DIRS = ("xnu/", "drivers/", "wifi/lx/src/", "mtk/")
+LOADER_DIR = "xnuloader/"
+USER_DIR = "userland/src/"
 
 KERNEL = re.compile(r'PE_parse_boot_arg(?:n|_str)?\(\s*"([A-Za-z0-9_.\-]+)"')
 # XNU's TUNABLE(type, variable, "boot-arg name", default) reads the argument at start-up, in the files of the display and GPU
@@ -58,17 +61,17 @@ USER = re.compile(r'strstr\(\s*(?:arguments|args|argument)\s*,\s*"([a-z][a-z0-9_
 
 # the group an argument is listed under: by the file that reads it (the first match decides)
 GROUPS = [
-    ("GPU and display", r"hakios\.(adreno|gpu|mali)\.|MiniIO(Surface|MobileFramebuffer)|gl_osmesa|eagl\.c"),
+    ("GPU and display", r"hakios\.(adreno|gpu|mali|mtk?(?:6785|6833)_mali)\.|MiniIO(Surface|MobileFramebuffer)|gl_osmesa|eagl\.c"),
     ("Security stand-ins", r"kern_minimac|miniamfi"),
-    ("Wi-Fi", r"hakios\.(wifi|wlfw|lx|sta|apple80211|mtk_connsys)\.|^lx_[a-z0-9]+\.c$"),     # wifi/lx/src/lx_*.c: the Linux layer
-    ("Cellular", r"hakios\.(mpss|ipa|cell|nas|qmi)\."),
+    ("Wi-Fi", r"hakios\.(wifi|wlfw|lx|sta|apple80211|mtk?(?:6785|6833)_(?:connsys|emi))\.|^lx_[a-z0-9]+\.c$"),
+    ("Cellular", r"hakios\.(mpss|ipa|cell|nas|qmi|mtk?(?:6785|6833)_ccci)\."),
     ("Audio and battery", r"hakios\.(adsp|audio|sound|speaker|mic|virtio_sound|battery|battguard)\."),
     ("Cameras", r"hakios\.camera\."),
-    ("Touch and buttons", r"hakios\.(goodix|input|buttons|virtio_input|mtk_keys|mtk_scp)\."),
-    ("Storage and APFS", r"hakios\.(ufs|ufshc|virtio_blk|sparse|apfs_check|mtk_emmc)\.|apfs_vfsops\."),
+    ("Touch and buttons", r"hakios\.(goodix|input|buttons|virtio_input|mtk_?(?:keys|scp)|mtk?(?:6785|6833)_touch)\."),
+    ("Storage and APFS", r"hakios\.(ufs|ufshc|virtio_blk|sparse|apfs_check|mtk_emmc|mtk?(?:6785|6833)_ufs)\.|apfs_vfsops\."),
     ("Network", r"hakios\.(net|virtio_net)\."),
     ("Haptics and torch", r"hakios\.(haptic|torch)\."),
-    ("Chip, thermal and PMIC", r"hakios\.(socinfo|thermal|pmic)\."),
+    ("Chip, thermal and PMIC", r"hakios\.(socinfo|thermal|pmic|mtk?(?:6785|6833)_pmic)\."),
     ("Version", r"hakios\.version\."),
     ("CPU, memory and boot", r"hakios\.cpufreq\.|GenericARMPE|loader_return|\(patch\)"),
     ("Debugging", r"user_exception_trace"),
@@ -97,16 +100,17 @@ SET_BY = {
 }
 
 
-def tracked(root):
-    out = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True).stdout
-    return [p.decode() for p in out.split(b"\0") if p]
+def source_paths(root):
+    out = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+                          *KERNEL_DIRS, LOADER_DIR, USER_DIR], cwd=root, capture_output=True, check=True).stdout
+    return sorted({os.fsdecode(p) for p in out.split(b"\0") if p})
 
 
 def scan(root, keep=None):
-    """{name: {"kernel": {files}, "loader": {files}, "user": {files}, "str": {files}}} found in the tracked source.
+    """{name: {"kernel": {files}, "loader": {files}, "user": {files}, "str": {files}}} found in the working source.
     `keep`, if given, is filled with {file name: text} of every source file read (the descriptions are taken from it)."""
     found = collections.defaultdict(lambda: {"kernel": set(), "loader": set(), "user": set(), "str": set()})
-    for f in tracked(root):
+    for f in source_paths(root):
         if not f.endswith((".c", ".cpp", ".m", ".h", ".patch")):
             continue
         try:
@@ -120,7 +124,7 @@ def scan(root, keep=None):
             text = "\n".join(l[1:] for l in text.splitlines() if l.startswith("+") and not l.startswith("+++"))
             base = "(patch)"
         # the kernel's side: where the drivers are kept (xnu/files/ until they moved to drivers/<subsystem>/) and the Linux layer
-        if f.startswith(("xnu/", "drivers/", "wifi/lx/src/", "mtk/")):
+        if f.startswith(KERNEL_DIRS):
             for m in KERNEL.finditer(text):
                 found[m.group(1)]["kernel"].add(base)
             for m in STRING.finditer(text):
@@ -132,10 +136,10 @@ def scan(root, keep=None):
             if OPTION_DEF.search(text):             # a file that has its own option(name): its callers name arguments
                 for m in OPTION_CALL.finditer(text):
                     found[m.group(1)]["kernel"].add(base)
-        if f.startswith("xnuloader/") and f.endswith(".c"):
+        if f.startswith(LOADER_DIR) and f.endswith(".c"):
             for m in LOADER.finditer(text):
                 found[m.group(1)]["loader"].add(base)
-        if f.startswith("userland/src/"):
+        if f.startswith(USER_DIR):
             for m in USER.finditer(text):
                 found[m.group(1)]["user"].add(base)
             if BOOT_ARG_DEF.search(text):

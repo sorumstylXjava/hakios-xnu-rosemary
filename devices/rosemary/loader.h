@@ -49,6 +49,13 @@
 #define BOARD_TOUCH_TCM         0
 /* MT6785's big cores are Cortex-A76 on their own OPP table; the MT6768 table is not its. */
 #define BOARD_BIG_CORES_CLOCK   0
+/*
+ * The big cluster while it is still off: 2002 MHz at 1.100 V, cpufreq_v1's mt6785 L table
+ * (cpu6/7, VPROC1, ARMPLL_L_CON1 0x214). The little cluster and CCI are left as LK set them.
+ * 0 leaves the big cluster alone.
+ */
+#define BOARD_BIG_CPU_MHZ       2002
+#define BOARD_BIG_CPU_UV        1100000
 
 /*
  * Root file system, two switches that must not both be on (mtkloader.c).
@@ -107,6 +114,8 @@
  * persistent_ram header is 3 x u32: sig "DBGC", start, size -- the same struct the loader's
  * ramoops_hdr writes (4.14 fs/pstore/ram_core.c).
  */
+/* 1080x2400 at scale 3 is 360x800 points, the iPhone layout the rest of this port is tuned for. */
+#define BOARD_DISPLAY_SCALE         3
 #define BOARD_RAMOOPS_CONSOLE       0x4d05f000ULL
 #define BOARD_RAMOOPS_CONSOLE_SIZE  0x40000u
 #define BOARD_RAMOOPS_PMSG          0x4d0e0000ULL
@@ -143,7 +152,14 @@
  * AGENTS.md §7.9 records the commands and the raw values.
  */
 #define BOARD_XNU_PHYS_BASE     0xc0000000ULL
-#define BOARD_XNU_MEM_SIZE      0x3fd00000ULL
+/*
+ * The window ends at 0xff000000, not 0xffd00000: 0xff000000..0xff3fffff is the CONNSYS
+ * firmware's EMI window and mtk_emi=1 in XNU takes it (zero, remap, MPU region 27). The
+ * 9 MiB between the window and the reserved hole goes with it because the map is one
+ * range; XNU loses 13 MiB of its ~1 GiB. Proven with this size: loader run #5 booted
+ * XNU (CONNSYS_EMI_SETUP) with the same shrink, 2026-12-12.
+ */
+#define BOARD_XNU_MEM_SIZE      0x3f000000ULL
 
 /* "pram": unmeasured too; no node, no zeroing of unclaimed DRAM. */
 #define BOARD_PANIC_LOG_BASE    0ULL

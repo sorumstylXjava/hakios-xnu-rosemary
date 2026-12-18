@@ -24,6 +24,8 @@
 #include <sys/hakios.net.h>
 #include <sys/hakios.virtio_blk.h>
 
+#include "hakios.mtk6785.h"
+
 /* the ends of a run (loader_return.c, the guards), which have no header of their own */
 void hakios_adsp_stop(void);
 void hakios_adsp_quiesce(void);
@@ -54,6 +56,23 @@ void hakios_tcm_init(void) {}
 
 #if !defined(HAKIOS_MTK_KEYS) && !defined(HAKIOS_MT6833_KEYS) && !defined(HAKIOS_MTK6785_KEYS)
 void hakios_mtk_keys_init(void) {}
+#endif
+
+#ifndef HAKIOS_MTK6785_PMIC
+void hakios_mtk6785_battery_probe_init(void) {}
+#endif
+
+#ifndef HAKIOS_BATTERY
+void hakios_battery_report(const struct hakios_battery_state *state) { (void)state; }
+#endif
+
+#ifndef HAKIOS_MTK6785_TOUCH
+void hakios_mtk6785_charger_state(int *external, int *status) { *external = 0; *status = 2; }
+#endif
+
+#ifndef HAKIOS_MTK6785_CONNSYS
+void hakios_mtk6785_connsys_probe_init(void) {}
+void hakios_mtk6785_emi_init(void) {}
 #endif
 
 #if !defined(HAKIOS_MALI) && !defined(HAKIOS_MT6833_MALI) && !defined(HAKIOS_MTK6785_MALI)

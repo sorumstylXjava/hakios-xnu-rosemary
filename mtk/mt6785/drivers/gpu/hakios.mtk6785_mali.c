@@ -44,6 +44,8 @@
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 
+#include "hakios.mtk6785.h"
+
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
 extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
@@ -68,26 +70,30 @@ extern struct mali_made { uint64_t address, size; uint32_t asked, flags; } gMali
 #define MFGPLL_CON0     0x250
 #define MFGPLL_CON1     0x254
 #define MFGPLL_PWR_CON0 0x25C
+#define MFGPLL_PCW_DIV  ((7u << 24) | 0x3fffffu)
+
+/* clk-mt6785.c: TOP_MUX_MFG and mfg_parents. */
+#define MFG_CFG         0x050
+#define MFG_CFG_SET     0x054
+#define MFG_CFG_CLR     0x058
+#define MFG_UPDATE      0x004
+#define MFG_LATCH       (1u << 14)
+#define MFG_SHIFT       16
+#define MFG_PARENT      (3u << MFG_SHIFT)
+#define MFG_GATE        (1u << 23)
 
 /*
  * VGPU, to know which OPP is safe before the mux is moved. MT6359's buck_vgpu11
  * (mt6359-regulator.c: 400000 uV at VOSEL 0, 6250 uV a step; mt6359-registers.h:
- * PMIC_DA_VGPU11_VOSEL is BUCK_VGPU11_DBG0 0x15a6, mask 0x7f). Read only: the preloader leaves
- * VGPU and VSRAM_GPU on, and this does not change either rail. The wrapper is the one the keys
- * driver uses (hakios.mtk6785_keys.c, from the MT6785 vendor pwrap_hal.h).
+ * PMIC_DA_VGPU11_VOSEL is BUCK_VGPU11_DBG0 0x15a6, mask 0x7f). The rail is read through the
+ * shared WACS2 owner; it is written only when boot-arg mali_volt=<mV> explicitly allows it.
  */
-#define PWRAP_PHYS      0x1000d000
-#define PWRAP_WACS2_CMD     0xc20
-#define PWRAP_WACS2_RDATA   0xc24
-#define PWRAP_WACS2_VLDCLR  0xc28
-#define PWRAP_FSM(r)        (((r) >> 16) & 7u)
-#define PWRAP_FSM_IDLE      0
-#define PWRAP_FSM_WFVLDCLR  6
-#define PWRAP_SYS_IDLE2     (1u << 22)
 #define MT6359_VGPU11_DBG0  0x15a6      /* PMIC_DA_VGPU11_VOSEL: what the buck reports */
 #define MT6359_VGPU11_ELR0  0x15ac      /* PMIC_RG_BUCK_VGPU11_VOSEL: what was asked for */
-#define VGPU_MIN_UV         400000u
-#define VGPU_STEP_UV        6250u
+#define MT6359_VGPU11_VOSEL MT6359_VGPU11_ELR0
+#define VGPU_VOSEL_MASK     0x7fu
+#define VGPU_MIN_UV         575000u    /* MT6785 mtk_gpufreq_core.h VGPU_MIN_VOLT, not a PLL OPP */
+#define VGPU_RAISE_MAX_UV   900000u    /* sanity cap for mali_volt; vendor VGPU_MAX_VOLT is 950 mV */
 
 /*
  * The GPU OPP table of MediaTek's own driver, mtk_gpufreq_core.h SEG_GPU_DVFS_FREQ0..40 and
@@ -108,9 +114,10 @@ static const uint32_t gpu_freq_khz[] = {
 
 SYSCTL_DECL(_kern_hakios);
 
-static vm_offset_t topckgen, infracfg, spm, mfgcfg, mali, pwrap;
+static vm_offset_t topckgen, infracfg, spm, mfgcfg, mali;
 static uint32_t reached, gpu_id, shader_mask;
 static uint32_t mali_max_mhz;           /* boot-arg mali_mhz: the most the GPU may run at; 0: the crystal */
+static uint32_t mali_max_uv;            /* boot-arg mali_volt: the most VGPU may be raised to; 0: never */
 
 SYSCTL_UINT(_kern_hakios, OID_AUTO, mali, CTLFLAG_RD | CTLFLAG_LOCKED, &reached, 0,
     "how far the Mali came up: 6 is a job run through page tables");
@@ -196,6 +203,20 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, say, CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_L
 char hakios_host_keep[HOST_KEEP_SIZE];
 uint32_t hakios_host_keep_len, hakios_host_keep_dropped;
 
+/* Append a complete line without printing it to the console or the minute log. */
+void
+hakios_mtk6785_host_keep_append(const char *line, size_t length)
+{
+	lck_mtx_lock(&kept_lock);
+	if (length <= sizeof(hakios_host_keep) - hakios_host_keep_len) {
+		memcpy(hakios_host_keep + hakios_host_keep_len, line, length);
+		hakios_host_keep_len += (uint32_t)length;
+	} else {
+		hakios_host_keep_dropped++;
+	}
+	lck_mtx_unlock(&kept_lock);
+}
+
 static int
 host_keep_line(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
@@ -215,14 +236,7 @@ host_keep_line(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 		line[length++] = '\n';
 	}
 	line[length] = 0;
-	lck_mtx_lock(&kept_lock);
-	if (hakios_host_keep_len + length <= sizeof(hakios_host_keep)) {
-		memcpy(hakios_host_keep + hakios_host_keep_len, line, length);
-		hakios_host_keep_len += length;
-	} else {
-		hakios_host_keep_dropped++;
-	}
-	lck_mtx_unlock(&kept_lock);
+	hakios_mtk6785_host_keep_append(line, length);
 	return 0;
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, host_keep, CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
@@ -244,14 +258,7 @@ hakios_host_keep_add(const char *format, ...)
 	hakios_keep("%s", line);
 	length = strlen(line);
 	line[length++] = '\n';
-	lck_mtx_lock(&kept_lock);
-	if (hakios_host_keep_len + length <= sizeof(hakios_host_keep)) {
-		memcpy(hakios_host_keep + hakios_host_keep_len, line, length);
-		hakios_host_keep_len += (uint32_t)length;
-	} else {
-		hakios_host_keep_dropped++;
-	}
-	lck_mtx_unlock(&kept_lock);
+	hakios_mtk6785_host_keep_append(line, length);
 }
 SYSCTL_UINT(_kern_hakios, OID_AUTO, host_keep_len, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_host_keep_len, 0, "");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, host_keep_dropped, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_host_keep_dropped, 0, "");
@@ -672,79 +679,74 @@ first_jobs(void)
 
 /* ---- the PMIC's word for VGPU, and the clock that word allows ---- */
 
-/* The wrapper's own channel, as hakios.mtk6785_keys.c has it (measured on this SoC). */
-static bool
-mali_pwrap_wait_fsm(uint32_t state)
-{
-	for (uint32_t spin = 0; spin < 100000; spin++) {
-		if (PWRAP_FSM(rd(pwrap, PWRAP_WACS2_RDATA)) == state) {
-			return true;
-		}
-	}
-	return false;
-}
-
-static bool
-mali_pwrap_wait_idle(void)
-{
-	for (uint32_t spin = 0; spin < 100000; spin++) {
-		uint32_t state = rd(pwrap, PWRAP_WACS2_RDATA);
-
-		if (PWRAP_FSM(state) == PWRAP_FSM_IDLE && (state & PWRAP_SYS_IDLE2) != 0) {
-			return true;
-		}
-	}
-	return false;
-}
-
-static bool
-mali_pmic_read(uint32_t reg, uint32_t *value)
-{
-	if (!mali_pwrap_wait_idle()) {
-		return false;
-	}
-	wr(pwrap, PWRAP_WACS2_CMD, (reg >> 1) << 16);
-	if (!mali_pwrap_wait_fsm(PWRAP_FSM_WFVLDCLR)) {
-		return false;
-	}
-	*value = rd(pwrap, PWRAP_WACS2_RDATA) & 0xffff;
-	wr(pwrap, PWRAP_WACS2_VLDCLR, 1);
-	return true;
-}
-
-/*
- * What VGPU is now, in uV: the lower of what the buck reports (DA VOSEL, DBG0) and what was asked
- * for (RG VOSEL, ELR0), which is what the preloader left on. The DA is read twice: the wrapper is
- * shared with the keys driver, and a read that lands in somebody else's transaction is not a
- * voltage. Either read failing, or the two not agreeing, leaves the crystal in place.
- */
 static bool
 mali_vgpu_uv(uint32_t *uv)
 {
-	uint32_t dbg0, elr0, again, vsel;
+	static const uint16_t regs[] = {
+		MT6359_VGPU11_DBG0, MT6359_VGPU11_ELR0, MT6359_VGPU11_DBG0, MT6359_VGPU11_ELR0,
+	};
+	uint16_t samples[4];
 
-	if (pwrap == 0 || !mali_pmic_read(MT6359_VGPU11_DBG0, &dbg0) ||
-	    !mali_pmic_read(MT6359_VGPU11_ELR0, &elr0) ||
-	    !mali_pmic_read(MT6359_VGPU11_DBG0, &again) || dbg0 != again) {
-		return false;
+	return hakios_mtk6785_pmic_read(regs, samples, sizeof(regs) / sizeof(regs[0])) &&
+	       mtk6785_vgpu_uv(samples, uv);
+}
+
+/* Parent 0 clk26m, 1 mfgpll_ck, 2 univpll_d3, 3 mainpll_d5. Verify the active-low gate too. */
+static bool
+mali_mfg_mux(uint32_t parent)
+{
+	uint32_t cfg;
+	bool ok;
+
+	/* Keep the attempted transition in pmsg even if the console is lost. */
+	hakios_host_keep_add("mali: mfg_sel -> %u", parent);
+	wr(topckgen, MFG_CFG_CLR, MFG_PARENT | MFG_GATE);
+	if (parent != 0) {
+		wr(topckgen, MFG_CFG_SET, parent << MFG_SHIFT);
 	}
-	vsel = (dbg0 & 0x7fu) < (elr0 & 0x7fu) ? (dbg0 & 0x7fu) : (elr0 & 0x7fu);
-	*uv = VGPU_MIN_UV + vsel * VGPU_STEP_UV;
-	return true;
+	wr(topckgen, MFG_UPDATE, MFG_LATCH);
+	delay(10);
+	cfg = rd(topckgen, MFG_CFG);
+	ok = (cfg & (MFG_PARENT | MFG_GATE)) == (parent << MFG_SHIFT);
+	if (!ok) {
+		printf("mali: mfg_sel %u failed (CLK_CFG_3 %#x)\n", parent, cfg);
+	}
+	hakios_host_keep_add("mali: mfg_sel %u %s (CLK_CFG_3 %#x)", parent, ok ? "taken" : "failed", cfg);
+	return ok;
+}
+
+static uint32_t
+mali_meter_read(void *base, uint32_t off)
+{
+	return rd((vm_offset_t)base, off);
+}
+
+static void
+mali_meter_write(void *base, uint32_t off, uint32_t value)
+{
+	wr((vm_offset_t)base, off, value);
+}
+
+static void
+mali_meter_delay(unsigned us)
+{
+	delay(us);
 }
 
 /*
- * mfg_sel to one parent: parent 0 clk26m, 1 mfgpll_ck, 2 univpll_d3, 3 mainpll_d5
- * (clk-mt6785.c mfg_parents). CK_CFG_3 0x50, CLR 0x54? -- the write-1-to-clear is 0x58, the
- * write-1-to-set 0x54, the update bit 0x004 bit 14 (the sequence already in mali_up()).
+ * clk-mt6785.c and cpufreq_v1's mtk_cpufreq_platform.c: ARMPLL_LL_CON1 at 0x204 is the little
+ * cluster's, ARMPLL_L_CON1 at 0x214 the big cluster's; 0x20c/0x21c are their PWR_CON0 registers.
+ * Bit 31 is the change request, 26:24 the post divider, 21:0 the 26 MHz multiplier.
  */
-static void
-mali_mfg_mux(uint32_t parent)
+#define ARMPLL_LITTLE_CON1  0x204
+#define ARMPLL_BIG_CON1     0x214
+
+static uint32_t
+mali_armpll_mhz(uint32_t con1)
 {
-	wr(topckgen, 0x58, 3u << 16);           /* clear the parent field */
-	wr(topckgen, 0x54, parent << 16);       /* set it */
-	wr(topckgen, 0x004, 1u << 14);          /* latch */
-	delay(10);
+	uint32_t post = 1u << ((con1 >> 24) & 7u);
+
+	return (uint32_t)((uint64_t)(con1 & 0x3fffffu) * 26u / (1u << 14) / post);
 }
 
 /*
@@ -752,74 +754,183 @@ mali_mfg_mux(uint32_t parent)
  * not changed: the preloader leaves VGPU and VSRAM_GPU on, and this only reads VGPU. MediaTek's
  * driver parks the mux on mainpll_d5 while MFGPLL's output changes, then moves back
  * (mtk_gpufreq_core.c __mt_gpufreq_clock_switch); the PLL is brought out of reset the way
- * clk-pll.c mtk_pll_prepare() does it. No boot-arg mali_mhz: nothing here runs.
+ * clk-pll.c mtk_pll_prepare() does it. A failed check goes back to the verified crystal;
+ * return false only when there is no verified clock to run the self-tests on.
  */
-static void
+static bool
 mali_raise_clock(void)
 {
-	uint32_t uv = 0, idx = GPU_OPP_COUNT, posdiv, dds, con1, cfg3;
+	uint32_t uv, idx = GPU_OPP_COUNT, target, posdiv, dds, con1, khz, again, need_uv;
+	uint16_t old_elr = 0, new_elr, vosel;
+	bool raised = false;
 	vm_offset_t apmixed;
+	struct mtk6785_mfg_meter meter = {
+		(void *)topckgen, mali_meter_read, mali_meter_write, mali_meter_delay,
+	};
 
-	if (mali_max_mhz == 0) {
-		printf("mali: mali_mhz not given; the GPU stays on the crystal (26 MHz)\n");
-		return;
+	printf("mali: clock: mali_mhz=%u\n", mali_max_mhz);
+	if (mali_max_mhz < 218) {
+		printf("mali: clock: staying on the crystal (26 MHz)\n");
+		return true;
 	}
 	if (!mali_vgpu_uv(&uv)) {
-		printf("mali: VGPU could not be read; the GPU stays on the crystal (26 MHz)\n");
-		return;
+		printf("mali: clock: no stable VGPU reading; staying on the crystal (26 MHz)\n");
+		hakios_host_keep_add("mali: clock: no stable VGPU reading; clk26m");
+		return true;
+	}
+	printf("mali: clock: VGPU %u uV (lower of stable DBG0/ELR0)\n", uv);
+	hakios_host_keep_add("mali: clock: VGPU %u uV", uv);
+	if (uv < VGPU_MIN_UV) {
+		printf("mali: clock: below vendor VGPU minimum; staying on the crystal (26 MHz)\n");
+		return true;
+	}
+	/*
+	 * mainpll_d5 (218.4 MHz) comes from mainpll, which is already running: moving the mux to it
+	 * is the one clock change that needs no PLL at all. mali_mhz=218 asks for exactly that, as a
+	 * test of the mux on its own.
+	 */
+	if (mali_max_mhz == 218) {
+		if (!mali_mfg_mux(3)) {
+			goto crystal;
+		}
+		printf("mali: mfg_sel 3 (mainpll_d5, nominal 218.4 MHz; no PLL programming)\n");
+		hakios_host_keep_add("mali: mfg_sel 3 (mainpll_d5, nominal 218.4 MHz)");
+		return true;
 	}
 	for (uint32_t i = 0; i < GPU_OPP_COUNT; i++) {
-		uint32_t volt_uv = (GPU_OPP_MV1000 - i * GPU_OPP_STEP) * 10u;
-
-		if (gpu_freq_khz[i] <= mali_max_mhz * 1000u && volt_uv <= uv) {
+		if (gpu_freq_khz[i] / 1000u <= mali_max_mhz) {
 			idx = i;
 			break;                  /* the table runs from the fastest entry down */
 		}
 	}
 	if (idx == GPU_OPP_COUNT) {
-		printf("mali: VGPU %u mV is below every OPP; the GPU stays on the crystal (26 MHz)\n", uv / 1000);
-		return;
+		printf("mali: clock: no OPP below mali_mhz=%u; staying on the crystal (26 MHz)\n", mali_max_mhz);
+		return true;
+	}
+	need_uv = (GPU_OPP_MV1000 - idx * GPU_OPP_STEP) * 10u;
+	if (need_uv > uv) {
+		/*
+		 * The rail is below every OPP that would allow this clock. Raise it only when the
+		 * boot-arg allowed exactly this, and prove the result with the same stable readback
+		 * used for the decision. A failure restores the request that was there.
+		 */
+		if (mali_max_uv == 0 || need_uv > mali_max_uv || !mtk6785_vgpu_vosel(need_uv, &vosel)) {
+			printf("mali: clock: OPP %u needs VGPU %u uV, above %u uV (mali_volt %u); crystal\n",
+			    idx, need_uv, uv, mali_max_uv);
+			hakios_host_keep_add("mali: clock: OPP %u needs %u uV, VGPU %u uV; clk26m", idx, need_uv, uv);
+			return true;
+		}
+		uint16_t elr = MT6359_VGPU11_ELR0;
+		if (!hakios_mtk6785_pmic_read(&elr, &old_elr, 1)) {
+			printf("mali: rail: cannot read the VOSEL request; staying on the crystal (26 MHz)\n");
+			return true;
+		}
+		new_elr = (old_elr & ~VGPU_VOSEL_MASK) | vosel;
+		printf("mali: rail: VGPU %u -> %u uV, VOSEL %#x -> %#x (allowed %u uV)\n",
+		    uv, need_uv, old_elr, new_elr, mali_max_uv);
+		hakios_host_keep_add("mali: rail: VGPU %u -> %u uV, VOSEL %#x -> %#x", uv, need_uv, old_elr, new_elr);
+		if (!hakios_mtk6785_pmic_write(MT6359_VGPU11_VOSEL, new_elr)) {
+			printf("mali: rail: the VOSEL write failed; staying on the crystal (26 MHz)\n");
+			hakios_host_keep_add("mali: rail: VOSEL write failed; clk26m");
+			return true;
+		}
+		for (unsigned i = 0; i < 20; i++) {
+			delay(1000);
+			if (mali_vgpu_uv(&uv) && uv >= need_uv) {
+				raised = true;
+				break;
+			}
+		}
+		if (!raised) {
+			printf("mali: rail: no stable %u uV readback; restoring %#x\n", need_uv, old_elr);
+			hakios_host_keep_add("mali: rail: no stable %u uV; restoring %#x", need_uv, old_elr);
+			(void)hakios_mtk6785_pmic_write(MT6359_VGPU11_VOSEL, old_elr);
+			return true;
+		}
+		printf("mali: rail: VGPU now %u uV\n", uv);
+		hakios_host_keep_add("mali: rail: VGPU now %u uV", uv);
+	} else {
+		printf("mali: rail: VGPU %u uV already allows OPP %u (%u uV)\n", uv, idx, need_uv);
 	}
 	apmixed = ml_io_map(APMIXED_PHYS, 0x1000);
+	printf("cpu clocks: big %u MHz, little %u MHz (ARMPLL, read-only)\n",
+	    apmixed ? mali_armpll_mhz(rd(apmixed, ARMPLL_BIG_CON1)) : 0,
+	    apmixed ? mali_armpll_mhz(rd(apmixed, ARMPLL_LITTLE_CON1)) : 0);
+	hakios_host_keep_add("cpu clocks: big %u MHz, little %u MHz",
+	    apmixed ? mali_armpll_mhz(rd(apmixed, ARMPLL_BIG_CON1)) : 0,
+	    apmixed ? mali_armpll_mhz(rd(apmixed, ARMPLL_LITTLE_CON1)) : 0);
 	if (apmixed == 0) {
-		printf("mali: apmixed did not map; the GPU stays on the crystal (26 MHz)\n");
-		return;
+		printf("mali: clock: apmixed did not map; the GPU stays on the crystal (26 MHz)\n");
+		if (raised) {
+			(void)hakios_mtk6785_pmic_write(MT6359_VGPU11_VOSEL, old_elr);
+		}
+		return true;
 	}
 	/*
-	 * Park first, then give MFGPLL its frequency and bring it up, then move the GPU to it:
-	 * mainpll_d5 (218.4 MHz) is already running and is MediaTek's parking parent.
+	 * Park first, bring MFGPLL up, and measure before moving the GPU to it. mainpll_d5
+	 * (218.4 MHz) is already running and is MediaTek's
+	 * parking parent (mtk_gpufreq_core.c __mt_gpufreq_clock_switch).
 	 */
-	mali_mfg_mux(3);
-	posdiv = gpu_freq_khz[idx] < 375000u ? 3u : 2u;    /* /8 below 375 MHz, /4 above */
-	dds = (((gpu_freq_khz[idx] / 100u * (1u << posdiv)) << 14) / 26u + 5u) / 10u;
-	con1 = 0x80000000u | (posdiv << 24) | (dds & 0x3fffffu);
-	wr(apmixed, MFGPLL_CON1, con1);
+	target = gpu_freq_khz[idx];
+	printf("mali: clock: OPP %u = %u kHz, parking on mainpll_d5\n", idx, target);
+	hakios_host_keep_add("mali: clock: OPP %u = %u kHz, parking on mainpll_d5", idx, target);
+	if (!mali_mfg_mux(3)) {
+		goto crystal;
+	}
 	wr(apmixed, MFGPLL_PWR_CON0, rd(apmixed, MFGPLL_PWR_CON0) | 1u);   /* PLL_PWR_ON */
 	delay(1);
 	wr(apmixed, MFGPLL_PWR_CON0, rd(apmixed, MFGPLL_PWR_CON0) & ~2u);  /* PLL_ISO_EN off */
 	delay(1);
 	wr(apmixed, MFGPLL_CON0, rd(apmixed, MFGPLL_CON0) | 1u);           /* PLL_EN */
 	delay(20);
-	mali_mfg_mux(1);
-	cfg3 = rd(topckgen, 0x50);
-	if (((cfg3 >> 16) & 3u) != 1u) {
-		mali_mfg_mux(0);                /* the PLL is not what the GPU runs on: back to the crystal */
-		printf("mali: mfg_sel did not take the PLL (CLK_CFG_3 %#x); back on the crystal (26 MHz)\n", cfg3);
-		return;
+	posdiv = target < 375000u ? 3u : 2u;    /* /8 below 375 MHz, /4 above */
+	dds = (((target / 100u * (1u << posdiv)) << 14) / 26u + 5u) / 10u;
+	con1 = 0x80000000u | (posdiv << 24) | (dds & 0x3fffffu);
+	hakios_host_keep_add("mali: clock: programming MFGPLL_CON1 %#x", con1);
+	wr(apmixed, MFGPLL_CON1, con1);
+	/* __mt_gpufreq_clock_switch() waits 20 us. PCW_CHG is a command, not proof of lock. */
+	delay(20);
+	if ((rd(apmixed, MFGPLL_CON1) & MFGPLL_PCW_DIV) != (con1 & MFGPLL_PCW_DIV)) {
+		printf("mali: clock: MFGPLL POSDIV/PCW readback mismatch\n");
+		goto crystal;
 	}
-	printf("mali: mfgpll %u MHz (VGPU %u mV, OPP %u, MFGPLL_CON1 %#x), mfg_sel %u\n",
-	    gpu_freq_khz[idx] / 1000, uv / 1000, idx, con1, (cfg3 >> 16) & 3u);
+	khz = mtk6785_mfgpll_measure_khz(&meter);
+	again = mtk6785_mfgpll_measure_khz(&meter);
+	printf("mali: clock: MFGPLL ABIST %u/%u kHz, target %u kHz\n", khz, again, target);
+	hakios_host_keep_add("mali: clock: MFGPLL ABIST %u/%u kHz, target %u kHz", khz, again, target);
+	if (!mtk6785_mfgpll_rate_matches(khz, target) || !mtk6785_mfgpll_rate_matches(again, target) ||
+	    !mali_mfg_mux(1)) {
+		goto crystal;
+	}
+	printf("mali: mfgpll selected (%u kHz target, %u/%u kHz ABIST), mfg_sel 1\n", target, khz, again);
+	hakios_host_keep_add("mali: mfgpll selected, mfg_sel 1");
+	return true;
+
+crystal:
+	if (!mali_mfg_mux(0)) {
+		printf("mali: clock: could not restore clk26m; not submitting jobs\n");
+		return false;
+	}
+	if (raised) {
+		if (hakios_mtk6785_pmic_write(MT6359_VGPU11_VOSEL, old_elr)) {
+			printf("mali: rail: restored the VOSEL request %#x\n", old_elr);
+			hakios_host_keep_add("mali: rail: restored VOSEL %#x", old_elr);
+		} else {
+			printf("mali: rail: could not restore VOSEL %#x\n", old_elr);
+		}
+	}
+	printf("mali: clock: restored the crystal (26 MHz)\n");
+	return true;
 }
 
 static void
 mali_up(void)
 {
-	uint32_t shaders, tiler, l2, inherited = 0, cfg3;
+	uint32_t shaders, tiler, l2, inherited = 0;
 
 	topckgen = ml_io_map(TOPCKGEN_PHYS, 0x1000);
 	infracfg = ml_io_map(INFRACFG_PHYS, 0x1000);
 	spm = ml_io_map(SPM_PHYS, 0x1000);
-	pwrap = ml_io_map(PWRAP_PHYS, 0x1000);
 	if (topckgen == 0 || infracfg == 0 || spm == 0) {
 		printf("mali: topckgen/infracfg/SPM did not map\n");
 		return;
@@ -857,18 +968,8 @@ mali_up(void)
 		return;
 	}
 
-	/*
-	 * 1: the clock. Clearing the mux field and writing 1 to the gate bit in CLR selects
-	 * parent 0 (clk26m) and opens the mux gate; the update bit latches it. Verify the
-	 * read-back before trusting the block with power. clk-mt6785.c: TOP_MUX_MFG, shift 16,
-	 * width 2, gate bit 23 active low, update bit 14.
-	 */
-	wr(topckgen, 0x58, (3u << 16) | (1u << 23));    /* CLK_CFG_3_CLR: parent field and gate */
-	wr(topckgen, 0x004, 1u << 14);                  /* CLK_CFG_UPDATE: latch clk26m */
-	delay(10);
-	cfg3 = rd(topckgen, 0x50);
-	if (((cfg3 >> 16) & 3u) != 0 || (cfg3 & (1u << 23))) {
-		printf("mali: mfg_sel did not take clk26m (CLK_CFG_3 %#x)\n", cfg3);
+	/* 1: start with a verified clock before trusting the block with power. */
+	if (!mali_mfg_mux(0)) {
 		return;
 	}
 	reached = 1;
@@ -930,7 +1031,9 @@ mali_up(void)
 	printf("mali: GPU_ID %#x (Mali-G76 r%up%u), shader cores %#x, tiler %#x, L2 %#x: all powered\n", gpu_id,
 	    (gpu_id >> 12) & 0xf, (gpu_id >> 4) & 0xff, shaders, tiler, l2);
 	/* the clock above the crystal, at the fastest OPP VGPU already allows (boot-arg mali_mhz) */
-	mali_raise_clock();
+	if (!mali_raise_clock()) {
+		return;
+	}
 
 	/* 5: something for it to do */
 	switch (first_jobs()) {
@@ -1394,17 +1497,39 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 			absolutetime_to_nanoseconds(now - began, &ns);
 			busy[fragment] += ns;
 			jobs[fragment]++;
-			if (since == 0) {
-				since = now;
-			} else {
-				absolutetime_to_nanoseconds(now - since, &ns);
-				if (ns >= 5ull * NSEC_PER_SEC) {
-					printf("mali: GPU busy %llu%% of %llu s: vertex and tiler %llu jobs %llu ms (%llu us each), "
-					    "fragment %llu jobs %llu ms (%llu us each)\n", (busy[0] + busy[1]) * 100 / ns,
-					    ns / NSEC_PER_SEC, jobs[0], busy[0] / 1000000, jobs[0] ? busy[0] / 1000 / jobs[0] : 0,
-					    jobs[1], busy[1] / 1000000, jobs[1] ? busy[1] / 1000 / jobs[1] : 0);
-					busy[0] = busy[1] = jobs[0] = jobs[1] = 0;
+			/* how long each job took: a count of the times, and the slow ones by name and number */
+			{
+				static uint64_t buckets[7], longest;
+				static unsigned said;
+				uint64_t us = ns / 1000;
+				unsigned bucket = us < 20 ? 0 : us < 50 ? 1 : us < 100 ? 2 : us < 250 ? 3 :
+				    us < 500 ? 4 : us < 1000 ? 5 : 6;
+
+				buckets[bucket]++;
+				if (us > longest) {
+					longest = us;
+				}
+				if (us >= 2000 && said < 32) {
+					said++;
+					printf("mali: a job took %llu us: seq %llu, %s\n", us, seq, fragment ? "fragment" : "vertex and tiler");
+				}
+				if (since == 0) {
 					since = now;
+				} else {
+					absolutetime_to_nanoseconds(now - since, &ns);
+					if (ns >= 5ull * NSEC_PER_SEC) {
+						printf("mali: GPU busy %llu%% of %llu s: vertex and tiler %llu jobs %llu ms (%llu us each), "
+						    "fragment %llu jobs %llu ms (%llu us each)\n", (busy[0] + busy[1]) * 100 / ns,
+						    ns / NSEC_PER_SEC, jobs[0], busy[0] / 1000000, jobs[0] ? busy[0] / 1000 / jobs[0] : 0,
+						    jobs[1], busy[1] / 1000000, jobs[1] ? busy[1] / 1000 / jobs[1] : 0);
+						printf("mali: job times: %llu under 20 us, %llu 20-50, %llu 50-100, %llu 100-250, %llu 250-500, "
+						    "%llu 500-1000, %llu 1 ms and more; the longest %llu us\n", buckets[0], buckets[1], buckets[2],
+						    buckets[3], buckets[4], buckets[5], buckets[6], longest);
+						bzero(buckets, sizeof(buckets));
+						longest = 0;
+						busy[0] = busy[1] = jobs[0] = jobs[1] = 0;
+						since = now;
+					}
 				}
 			}
 		}
@@ -1525,6 +1650,17 @@ hakios_mali_init(void)
 	(void)PE_parse_boot_argn("mali_trace", &mali_trace, sizeof(mali_trace));
 	/* mali_mhz=<N>: the most the GPU may run at (an entry of mtk_gpufreq_core.h's table); 0: the crystal */
 	(void)PE_parse_boot_argn("mali_mhz", &mali_max_mhz, sizeof(mali_max_mhz));
+	/*
+	 * mali_volt=<mV>: allow VGPU to be raised to this voltage, and no further. Without it the
+	 * rail stays as the preloader left it, so an OPP above it is refused, as before.
+	 */
+	uint32_t mali_volt_mv = 0;
+	if (PE_parse_boot_argn("mali_volt", &mali_volt_mv, sizeof(mali_volt_mv)) && mali_volt_mv >= 400) {
+		mali_max_uv = mali_volt_mv * 1000u;
+		if (mali_max_uv > VGPU_RAISE_MAX_UV) {
+			mali_max_uv = VGPU_RAISE_MAX_UV;
+		}
+	}
 	if (!PE_parse_boot_argn("mali", &on, sizeof(on)) || on == 0) {
 		return;
 	}

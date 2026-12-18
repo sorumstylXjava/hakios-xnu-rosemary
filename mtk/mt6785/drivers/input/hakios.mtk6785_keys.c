@@ -25,79 +25,29 @@
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
 
+#include "hakios.mtk6785.h"
+
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 #define KPD_PHYS        0x10010000
 #define KP_MEM1         0x0004          /* keys 0..15, a bit clear while the key is down */
+#define KP_MEM2         0x0008
+#define KP_MEM3         0x000c
+#define KP_MEM4         0x0010
+#define KP_MEM5         0x0014
+#define KP_DEBOUNCE     0x0018
+#define KP_SEL          0x0020
+#define KP_EN           0x0024          /* mt6768/hal_kpd.h: KP_EN, enable_kpd() */
 
-#define PWRAP_PHYS      0x1000d000
-#define PWRAP_WACS2_CMD     0xc20
-#define PWRAP_WACS2_RDATA   0xc24
-#define PWRAP_WACS2_VLDCLR  0xc28
-#define PWRAP_FSM(r)        (((r) >> 16) & 7u)
-#define PWRAP_FSM_IDLE      0
-#define PWRAP_FSM_WFVLDCLR  6
-/* bit 22 is GET_SYS_IDLE2 in the MT6785 vendor wrapper (pmic_wrap/mt6768/pwrap_hal.h): 1 while
- * the wrapper itself is idle. begonia's driver, measured on this SoC, waits for it too. */
-#define PWRAP_SYS_IDLE2     (1u << 22)
-
-#define MT6359_TOPSTATUS    0x2a
+#define MT6359_TOPSTATUS    0x2a        /* mt6359-registers.h: PMIC_PWRKEY_DEB_ADDR */
 #define PWRKEY_DEB          (1u << 1)   /* clear while the power key is down */
 
-static vm_offset_t kpd, pwrap;
+static vm_offset_t kpd;
 
 static inline uint32_t
 rd(vm_offset_t base, uint32_t at)
 {
 	return *(volatile uint32_t *)(base + at);
-}
-
-static inline void
-wr(vm_offset_t base, uint32_t at, uint32_t value)
-{
-	*(volatile uint32_t *)(base + at) = value;
-	__asm__ volatile("dsb sy" ::: "memory");
-}
-
-static bool
-pwrap_wait_fsm(uint32_t state)
-{
-	for (uint32_t spin = 0; spin < 100000; spin++) {
-		if (PWRAP_FSM(rd(pwrap, PWRAP_WACS2_RDATA)) == state) {
-			return true;
-		}
-	}
-	return false;
-}
-
-/* free for a command: the WACS2 state machine idle and the wrapper reporting its own idle */
-static bool
-pwrap_wait_idle(void)
-{
-	for (uint32_t spin = 0; spin < 100000; spin++) {
-		uint32_t state = rd(pwrap, PWRAP_WACS2_RDATA);
-
-		if (PWRAP_FSM(state) == PWRAP_FSM_IDLE && (state & PWRAP_SYS_IDLE2) != 0) {
-			return true;
-		}
-	}
-	return false;
-}
-
-/* One PMIC register through the wrapper's own channel: idle, command, wait for the answer, take it. */
-static bool
-pmic_read(uint32_t reg, uint32_t *value)
-{
-	if (!pwrap_wait_idle()) {
-		return false;
-	}
-	wr(pwrap, PWRAP_WACS2_CMD, (reg >> 1) << 16);
-	if (!pwrap_wait_fsm(PWRAP_FSM_WFVLDCLR)) {
-		return false;
-	}
-	*value = rd(pwrap, PWRAP_WACS2_RDATA) & 0xffff;
-	wr(pwrap, PWRAP_WACS2_VLDCLR, 1);
-	return true;
 }
 
 struct key {
@@ -115,30 +65,47 @@ static struct key keys[3] = {
 static void
 keys_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	static const uint16_t topstatus = MT6359_TOPSTATUS;
 	uint32_t log = 0, presses = 0;
 
 	PE_parse_boot_argn("keylog", &log, sizeof(log));
 	kpd = ml_io_map(KPD_PHYS, 0x1000);
-	pwrap = ml_io_map(PWRAP_PHYS, 0x1000);
-	if (kpd == 0 || pwrap == 0) {
-		printf("mtk6785keys: cannot map the keypad or the PMIC wrapper\n");
+	if (kpd == 0) {
+		printf("mtk6785keys: cannot map the keypad\n");
 		return;
 	}
-	printf("mtk6785keys: the buttons are looked at every 20 ms; keypad %#x, PMIC status %s\n",
-	    rd(kpd, KP_MEM1), pwrap_wait_idle() ? "reachable" : "NOT REACHABLE");
+	/*
+	 * The keypad block is not left scanning by LK: the vendor's kpd.c enables it
+	 * (KP_EN=1) and sets the debounce. Without this KP_MEM1 stays 0xffff.
+	 */
+	*(volatile uint16_t *)(kpd + KP_DEBOUNCE) = 1024;
+	*(volatile uint16_t *)(kpd + KP_EN) = 1;
+	__asm__ volatile("dsb sy" ::: "memory");
+	delay(2000);
+	printf("mtk6785keys: keypad enabled (DEB %u, EN %#x), MEM1 %#x\n",
+	    *(volatile uint16_t *)(kpd + KP_DEBOUNCE), *(volatile uint16_t *)(kpd + KP_EN), rd(kpd, KP_MEM1));
 
 	for (unsigned tick = 1;; tick++) {
-		uint32_t mem = rd(kpd, KP_MEM1), top = PWRKEY_DEB;
+		uint32_t mem = rd(kpd, KP_MEM1);
+		uint16_t top = 0;
+		bool pmic_ok = hakios_mtk6785_pmic_read(&topstatus, &top, 1);
 		bool now[3];
 
-		(void)pmic_read(MT6359_TOPSTATUS, &top);
 		now[0] = !(mem & (1u << 0));
 		now[1] = !(mem & (1u << 1));
 		now[2] = !(top & PWRKEY_DEB);
+		if (tick == 1) {
+			printf("mtk6785keys: poll 20 ms; keypad %#x, PMIC %s\n", mem,
+			    pmic_ok ? "reachable" : "unavailable");
+		}
 
 		for (unsigned i = 0; i < 3; i++) {
 			struct key *k = &keys[i];
 
+			if (i == 2 && !pmic_ok) {
+				k->seen = k->down;    /* missing sample, not a release; restart debounce */
+				continue;
+			}
 			/* the same twice in a row, or it is a bounce */
 			if (now[i] == k->seen && now[i] != k->down) {
 				k->down = now[i];
@@ -152,7 +119,8 @@ keys_thread(__unused void *parameter, __unused wait_result_t result)
 			k->seen = now[i];
 		}
 		if (tick % 3000 == 0) {
-			printf("mtk6785keys: so far %u presses; keypad %#x, PMIC status %#x\n", presses, mem, top);
+			printf("mtk6785keys: so far %u presses; keypad %#x, PMIC status %s%#x\n",
+			    presses, mem, pmic_ok ? "" : "unavailable, not ", top);
 		}
 		delay(20000);
 	}

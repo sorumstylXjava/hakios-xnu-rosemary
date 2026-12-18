@@ -23,6 +23,8 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "mtkdbg.h"
+#include "mtkpwrap.h"
+#include "run_state.h"
 #include "msdc.h"
 #if BOARD_TOUCH_TCM
 #include "mtkspi.h"
@@ -71,6 +73,18 @@
  */
 #ifndef XNU_RETURN_HOLD
 #define XNU_RETURN_HOLD      0
+#endif
+
+/* Keep the primary off the Android chain path after running XNU. The watcher owns the final log
+ * and resets through LK; if it does not reset in time, the primary uses the watchdog instead. */
+#ifndef XNU_RETURN_VIA_WATCHER
+#define XNU_RETURN_VIA_WATCHER 0
+#endif
+#define XNU_RETURN_WATCHER_GRACE_MS 5000
+/* A single-shot image ignores foreign markers, and chains Android (without rescuing old DRAM)
+ * on re-entry with its own RUNNING or DONE marker. Use a fresh boot-arg epoch for each such image. */
+#ifndef XNU_IMAGE_EPOCH
+#define XNU_IMAGE_EPOCH      0
 #endif
 
 /*
@@ -139,9 +153,8 @@
 #define ZONE_WRITE_TEST     0
 #endif
 /*
- * TRACE_TAGS: a unique tag (CNTPCT, CurrentEL) at three points of the normal path, each flushed:
- * after plog_reset(), after boot_choice() and just before jump_to_kernel(). TRACE_STOP: stop
- * there instead of jumping (build A of the bisect, so the loader alone is measured).
+ * TRACE_TAGS: flush entry, marker decision and boot milestones with the image epoch, CNTPCT
+ * and CurrentEL. TRACE_STOP: stop just before jumping (so the loader alone is measured).
  */
 /*
  * P0_TEST: prove the program was entered at all. One unique tag in the zone (flushed) and a
@@ -358,20 +371,33 @@ static const uint8_t core_order[8] = { 0, 7, 6, 1, 2, 3, 4, 5 };
 #else
 #define XNU_ROOT_ARG        "rd=md0"
 #endif
-#if XNU_VERBOSE
-#define XNU_BOOT_ARGS       "debug=0x8 serial=3 " XNU_ROOT_ARG " -v " XNU_EXTRA_ARGS " loader_return_after=" XNU_RETURN_AFTER
+/* With the EMI window taken for CONNSYS, the kernel is told where it is (mtkconnsys.h's setup). */
+#if CONNSYS_EMI_SETUP
+#define XNU_EMI_ARG         " connsys_emi_pa=0xff000000"
 #else
-#define XNU_BOOT_ARGS       "debug=0x8 serial=3 " XNU_ROOT_ARG " " XNU_EXTRA_ARGS " loader_return_after=" XNU_RETURN_AFTER
+#define XNU_EMI_ARG         ""
+#endif
+#if XNU_VERBOSE
+#define XNU_BOOT_ARGS       "debug=0x8 serial=3 " XNU_ROOT_ARG " -v " XNU_EXTRA_ARGS XNU_EMI_ARG " loader_return_after=" XNU_RETURN_AFTER
+#else
+#define XNU_BOOT_ARGS       "debug=0x8 serial=3 " XNU_ROOT_ARG " " XNU_EXTRA_ARGS XNU_EMI_ARG " loader_return_after=" XNU_RETURN_AFTER
 #endif
 
 #define CHAIN_OFFSET        0x40000u
 #define KERNEL_PA           0x40080000ULL
 #define CHAIN_STUB_PA       0x4a000000ULL
 
-/* Run state, kept in DRAM across the watchdog reset (three copies: a bit may flip). The address
- * is the board's (MARKER_PA in board.h); 0 means not measured, and marker_set/get do nothing. */
-#define MARK_RUNNING        0x4e52584eu /* "NXRN" */
-#define MARK_DONE           0x4e44584eu /* "NXDN" */
+/* These paths need a retained marker to avoid starting XNU all over again after reset. */
+#if (XNU_IMAGE_EPOCH || XNU_RETURN_VIA_WATCHER) && (!MARKER_PA || NO_MARKER || MARKER_CLEAR || \
+    MARKER_ZERO || MARKER_ZERO_ONCE || MARKER_CLEAR_FIRST || RESCUE_LOG_FIRST || RESCUE_LOG_NOW)
+#error "an image epoch or watcher return requires the board's marker without recovery overrides"
+#endif
+#if XNU_RETURN_VIA_WATCHER && XNU_RETURN_HOLD
+#error "hold on return and return via the watcher are mutually exclusive"
+#endif
+
+#define MARK_RUNNING        loader_marker(XNU_IMAGE_EPOCH, false)
+#define MARK_DONE           loader_marker(XNU_IMAGE_EPOCH, true)
 
 #define MH_MAGIC_64         0xfeedfacfu
 #define LC_SEGMENT_64       0x19
@@ -453,7 +479,24 @@ struct payload_info {
 	uint32_t ramdisk_size;
 	const uint8_t *system;          /* "system": a whole system image in the payload (a RAM boot) */
 	uint32_t system_size;
+	const uint8_t *firmware[5];     /* "firmware_mcu"/"_bt"/"_wifi"/"firmware_mcupatch": CONNSYS patches */
+	uint32_t firmware_size[5];
 	const char *kernel_version;     /* kernel.ver (xnuloader/mkpayload.py): the kernel gets it as hakios_kver= */
+};
+
+/*
+ * The firmware table the kernel reads through consys_fw_pa= (drivers/core/hakios.mtk6785_rompatch.h
+ * has the same struct). The loader copies it and the files below the device tree, so they sit in
+ * XNU's RAM map below topOfKernelData and phystokv() reaches them.
+ */
+#define FW_TABLE_MAGIC 0x31574643u /* "CFW1" */
+#define FW_TABLE_MAX   5
+struct fw_entry {
+	uint32_t id, pa, size, reserved;
+};
+struct fw_table {
+	uint32_t magic, count;
+	struct fw_entry entry[FW_TABLE_MAX];
 };
 
 /* The XNU symbols the loader works with (kernel virtual addresses, 0 if absent). */
@@ -470,6 +513,9 @@ static const uint8_t *xkernel;  /* its Mach-O file, for symbols */
 /* XNU's x29, x30, TCR_EL1 and TTBR1_EL1 when it came back (start.S) */
 uint64_t xnu_fp[4];
 static volatile uint64_t xnu_back __attribute__((aligned(64))); /* set by xnu_returned() */
+static struct {
+	uint64_t pa, len, reason, code, elr, far;
+} return_log __attribute__((aligned(64)));
 
 struct dt_writer {
 	uint8_t *base, *cur;
@@ -569,6 +615,30 @@ static void uart_putc(char c)
 static void plog_flush(void);
 static int plog_eager;          /* probe builds: put every finished line in DRAM at once */
 
+/*
+ * The loader's own lines for the watcher's ramoops snapshot. The diagnostic reports print
+ * before XNU runs, and the watcher's snapshot replaces the pstore zone with the kernel's
+ * log alone; the bytes captured here are written first so the report survives that reset.
+ * Only switched on around the CONNSYS reports, and small enough for the loader's BSS gap.
+ */
+#define KEEP_CAP (16 * 1024)
+static char keep_buf[KEEP_CAP];
+static unsigned keep_len;
+static int keep_on;
+
+#if CONNSYS_EMI_SETUP || CONNSYS_POWER_ON || CONNSYS_AP_DUMP || CONNSYS_AP_CYCLE
+static void keep_begin(void)
+{
+	keep_len = 0;
+	keep_on = 1;
+}
+
+static void keep_end(void)
+{
+	keep_on = 0;
+}
+#endif
+
 static void out_putc(char c)
 {
 	if (c == '\n') {
@@ -576,6 +646,9 @@ static void out_putc(char c)
 	}
 	uart_putc(c);
 	dbg_putc(c);
+	if (keep_on && keep_len < KEEP_CAP) {
+		keep_buf[keep_len++] = c;
+	}
 	if (plog_eager && c == '\n') {
 		plog_flush();
 	}
@@ -599,6 +672,37 @@ static void out_hex(uint64_t v)
 	for (; i >= 0; i -= 4) {
 		out_putc(hex[(v >> i) & 0xf]);
 	}
+}
+
+/* appends " name=0x..." to the boot line if it still fits; returns the new length. */
+static uint32_t
+boot_arg_hex(char *line, uint32_t used, const char *name, uint64_t value)
+{
+	static const char hex[] = "0123456789abcdef";
+	char digits[16];
+	uint32_t n = 0;
+	uint32_t need = 1 + (uint32_t)strlen(name) + 3;
+
+	do {
+		digits[n++] = hex[value & 0xf];
+		value >>= 4;
+	} while (value);
+	need += n;
+	if (used + need >= BOOT_LINE_LENGTH) {
+		return used;
+	}
+	line[used++] = ' ';
+	while (*name) {
+		line[used++] = *name++;
+	}
+	line[used++] = '=';
+	line[used++] = '0';
+	line[used++] = 'x';
+	while (n) {
+		line[used++] = digits[--n];
+	}
+	line[used] = 0;
+	return used;
 }
 
 static void out_dec(uint64_t v)
@@ -753,6 +857,10 @@ static const struct payload_header *payload_find(void)
 	return ph;
 }
 
+static const char *const firmware_names[5] = {
+	"firmware_mcu", "firmware_bt", "firmware_wifi", "firmware_mcupatch", "firmware_wlanram"
+};
+
 static int parse_payload(struct payload_info *pi)
 {
 	const struct payload_header *ph = payload_find();
@@ -778,10 +886,97 @@ static int parse_payload(struct payload_info *pi)
 			pi->system_size = e->size;
 		} else if (strcmp(e->name, "kernel.ver") == 0 && e->size > 1) {
 			pi->kernel_version = (const char *)(p + sizeof(*e));
+		} else {
+			for (unsigned i = 0; i < 5; i++) {
+				if (strcmp(e->name, firmware_names[i]) == 0) {
+					pi->firmware[i] = p + sizeof(*e);
+					pi->firmware_size[i] = e->size;
+				}
+			}
 		}
 		p += sizeof(*e) + ((e->size + 15) & ~15u);
 	}
 	return pi->kernel != NULL && ((const struct mach_header_64 *)pi->kernel)->magic == MH_MAGIC_64;
+}
+
+/* ---- firmware that rides in the staged boot image ---- */
+
+/*
+ * The CONNSYS ROM patches are too large for the decompressed kernel: this LK stops starting an
+ * image whose blob passes a limit that the bisect image (59,813,424 bytes) already sits close to.
+ * chainboot.py therefore puts them after the boot image's dtb section and makes dtb_size cover
+ * them. LK reads g_bimg_sz bytes into SCRATCH_ADDR (target/k85v1_64/rules.mk: 0x4E000000) and
+ * copies only fdt_totalsize of the dtb to tags_addr (boot_info.c:196), so the table is still in
+ * the staged image when this program runs.
+ */
+#define BOOTIMG_STAGED_PA   0x4e000000ull
+#define FW_BOOTIMG_MAGIC    0x32574643u /* "CFW2" */
+
+static uint32_t ld32(const void *p)
+{
+	return *(const volatile uint32_t *)p;
+}
+
+static void firmware_from_bootimg(struct payload_info *pi)
+{
+	const uint8_t *b = (const uint8_t *)(uintptr_t)BOOTIMG_STAGED_PA;
+	const uint32_t page = ld32(b + 36), hver = ld32(b + 40);
+	uint64_t off;
+	uint32_t dtb_size;
+
+	if (memcmp_n(b, "ANDROID!", 8) != 0) {
+		out("firmware: no boot image at ");
+		out_hex(BOOTIMG_STAGED_PA);
+		out("\n");
+		return;
+	}
+	if (hver < 2 || page < 512 || (page & (page - 1))) {
+		out("firmware: staged boot image is not header v2, or its page size is odd\n");
+		return;
+	}
+#define FW_PAGES(n) (((uint64_t)(n) + page - 1) & ~(uint64_t)(page - 1))
+	off = page + FW_PAGES(ld32(b + 8)) + FW_PAGES(ld32(b + 16)) + FW_PAGES(ld32(b + 24)) +
+	    FW_PAGES(ld32(b + 1632));
+#undef FW_PAGES
+	dtb_size = ld32(b + 1648);
+	for (uint64_t p = 0; dtb_size && p + 16 <= dtb_size; p += page) {
+		const uint8_t *t = b + off + p;
+		uint32_t count, total;
+
+		if (ld32(t) != FW_BOOTIMG_MAGIC) {
+			continue;
+		}
+		count = ld32(t + 4);
+		total = ld32(t + 8);
+		if (count == 0 || count > 5 || total > dtb_size - p || total < 16 + 16 * count) {
+			continue;
+		}
+		out("firmware: boot image table at ");
+		out_hex((uint64_t)(uintptr_t)t);
+		out("\n");
+		for (uint32_t i = 0; i < count; i++) {
+			const uint32_t id = ld32(t + 16 + 16 * i);
+			const uint32_t eoff = ld32(t + 20 + 16 * i);
+			const uint32_t size = ld32(t + 24 + 16 * i);
+
+			if (id < 1 || id > 5 || size <= 48 || eoff > total || size > total - eoff) {
+				out("firmware: one boot image entry is malformed, skipped\n");
+				continue;
+			}
+			if (pi->firmware[id - 1]) {
+				continue;       /* the payload's own entry wins */
+			}
+			pi->firmware[id - 1] = t + eoff;
+			pi->firmware_size[id - 1] = size;
+			out("firmware: ");
+			out(firmware_names[id - 1]);
+			out(" ");
+			out_dec(size);
+			out(" B from the boot image\n");
+		}
+		return;
+	}
+	out("firmware: the staged boot image has no CFW2 table in its dtb section\n");
 }
 
 static void find_syms(const uint8_t *kernel, struct xnu_syms *s)
@@ -1135,7 +1330,7 @@ static uint32_t build_device_tree(uint64_t dt_pa, uint64_t rd_pa, uint64_t rd_si
 	dt_prop_u64(&w, "dram-base", XNU_PHYS_BASE);
 	dt_prop_u64(&w, "dram-size", XNU_MEM_SIZE);
 	dt_prop_u32(&w, "debug-enabled", 1);
-	dt_prop_u32(&w, "display-scale", 2);
+	dt_prop_u32(&w, "display-scale", BOARD_DISPLAY_SCALE);
 	dt_prop_u32(&w, "display-rotation", 0);
 	dt_prop_str(&w, "psci-method", "smc");
 	static const uint8_t wifi_address[6] = { 0x02, 0x52, 0x44, 0x57, 0x00, 0x01 };
@@ -1277,7 +1472,10 @@ static void __attribute__((noreturn)) chain_android(void)
 	const volatile uint32_t *img = (const volatile uint32_t *)((uint64_t)_start + CHAIN_OFFSET);
 	uint64_t image_size = (hdr[5] + 7) & ~7ULL; /* res2 */
 
-	marker_set(0);
+	/* An epoch image is single-shot even if the post-reset Android chain fails and LK retries B. */
+	if (!XNU_IMAGE_EPOCH) {
+		marker_set(0);
+	}
 	if (image_size == 0 || img[14] != 0x644d5241u) { /* "ARM\x64" */
 		out("no Android kernel in this image: reset\n");
 		dbg_delay_ms(3000);
@@ -1286,7 +1484,12 @@ static void __attribute__((noreturn)) chain_android(void)
 #if TOUCH_PROBE && BOARD_TOUCH_TCM
 	touch_hand_back();
 #endif
-	out("starting Android\n");
+	if (XNU_IMAGE_EPOCH || XNU_RETURN_VIA_WATCHER) {
+		dbg_puts("starting Android\n");
+		plog_flush();
+	} else {
+		out("starting Android\n");
+	}
 
 	volatile uint32_t *dst = (volatile uint32_t *)CHAIN_STUB_PA;
 	const volatile uint32_t *src = (const volatile uint32_t *)chain_stub;
@@ -1301,6 +1504,22 @@ static void __attribute__((noreturn)) chain_android(void)
 
 void loader_fault(uint64_t vec, uint64_t esr, uint64_t elr, uint64_t far)
 {
+#if TRACE_TAGS
+	uint64_t screen = fbc.base;
+	fbc.base = 0;
+	trace_tag("PF loader_fault");
+	dbg_puts("vector 0x");
+	dbg_hex(vec, 4);
+	dbg_puts(" ESR 0x");
+	dbg_hex(esr, 16);
+	dbg_puts(" ELR 0x");
+	dbg_hex(elr, 16);
+	dbg_puts(" FAR 0x");
+	dbg_hex(far, 16);
+	dbg_puts("\n");
+	plog_flush();
+	fbc.base = screen;
+#endif
 	fbc.fg = 0xffff4040u;
 	out("\n*** loader fault: vector ");
 	out_hex(vec);
@@ -1444,11 +1663,11 @@ static void save_host_keep(const struct xnu_syms *s)
 	h->start = at;          /* not wrapped: Linux takes data[start..size) then data[0..start) */
 	h->size = at;
 	dcache_clean_range(RAMOOPS_PMSG, RAMOOPS_PMSG_SIZE);
-	out("host_keep: ");
-	out_dec(len);
-	out(" bytes into pmsg, ");
-	out_dec(dropped);
-	out(" lines dropped\n");
+	dbg_puts("host_keep: ");
+	dbg_dec(len);
+	dbg_puts(" bytes into pmsg, ");
+	dbg_dec(dropped);
+	dbg_puts(" lines dropped\n");
 #else
 	(void)s;
 #endif
@@ -1779,12 +1998,25 @@ static void read_screen(void)
 
 /*
  * XNU is back (start.S xnu_return_stub): MMU off, our vectors, our stack. Its log was
- * linearized and written back to RAM by XNU. Save it, show its end, then reset into Android.
+ * linearized and written back to RAM by XNU. Hand it to the watcher, or use the legacy path.
  */
-static void plog_flush(void);
-
 void xnu_returned(uint64_t log_pa, uint64_t len, uint64_t reason, uint64_t code, uint64_t elr, uint64_t far)
 {
+	if (XNU_RETURN_VIA_WATCHER) {
+		/* Publish data before the flag. Only the watcher may touch the log zones now. */
+		return_log.pa = log_pa;
+		return_log.len = len;
+		return_log.reason = reason;
+		return_log.code = code;
+		return_log.elr = elr;
+		return_log.far = far;
+		dcache_clean_range((uint64_t)&return_log, sizeof(return_log));
+		xnu_back = 1;
+		dcache_clean_range((uint64_t)&xnu_back, sizeof(xnu_back));
+		dbg_delay_ms(XNU_RETURN_WATCHER_GRACE_MS);
+		/* No watcher (or it stalled): reset without racing it for pstore or chaining here. */
+		wdt_reset();
+	}
 	struct span sp = { (const volatile char *)log_pa, len };
 
 	wdt_disable();
@@ -2110,25 +2342,57 @@ static void timer_probe(void)
 static uint64_t watcher_l1[512] __attribute__((aligned(4096)));
 static volatile uint64_t watcher_started __attribute__((aligned(64)));
 
+static void marker_flush(void)
+{
+#if MARKER_PA && !NO_MARKER
+	dcache_clean_range(MARKER_PA, 192);
+#endif
+}
+
 static void plog_flush(void)
 {
 #if RAMOOPS_CONSOLE
 	dcache_clean_range(RAMOOPS_CONSOLE, RAMOOPS_CONSOLE_SIZE);
 #endif
-#if MARKER_PA
-	dcache_clean_range(MARKER_PA, 192);
-#endif
+	marker_flush();
 }
 
 #if TRACE_TAGS
+static uint32_t entry_marker;
+
+static void trace_prefix(void)
+{
+	dbg_puts("[TAG] ");
+	if (XNU_IMAGE_EPOCH) {
+		dbg_puts("image-epoch ");
+		dbg_dec(XNU_IMAGE_EPOCH);
+		dbg_putc(' ');
+	}
+}
+
+static void trace_marker(void)
+{
+	uint64_t screen = fbc.base;
+	enum loader_marker_action action = loader_marker_action(entry_marker, XNU_IMAGE_EPOCH, XNU_RETURN_VIA_WATCHER);
+
+	fbc.base = 0;
+	trace_prefix();
+	dbg_puts("PM entry marker 0x");
+	dbg_hex(entry_marker, 8);
+	dbg_puts(action == LOADER_CHAIN ? " -> chain, preserve pstore\n" : action == LOADER_RESCUE ? " -> rescue_log\n" :
+	    entry_marker ? " -> start, unowned marker ignored\n" : " -> start\n");
+	fbc.base = screen;
+}
+
 /* A unique line (the system counter differs every boot) at each step of the normal path. */
 static void trace_tag(const char *where)
 {
-	uint64_t el, ticks = dbg_ticks();
+	uint64_t screen = fbc.base, el, ticks = dbg_ticks();
 
 	__asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
-	/* dbg_puts, not out(): out() polls the UART first and can hang before the zone is written. */
-	dbg_puts("[TAG] ");
+	/* Only touch the zone; neither UART nor framebuffer may be usable yet. */
+	fbc.base = 0;
+	trace_prefix();
 	dbg_puts(where);
 	dbg_puts(" ticks ");
 	dbg_hex(ticks, 16);
@@ -2136,6 +2400,7 @@ static void trace_tag(const char *where)
 	dbg_dec(el >> 2);
 	dbg_puts("\n");
 	plog_flush();
+	fbc.base = screen;
 }
 #endif
 
@@ -2157,6 +2422,9 @@ static int kernel_log_spans(struct span *sp)
 	uint8_t wrapped = *(const volatile uint8_t *)kva_to_pa(xsyms.log_wrapped);
 	int n = 0;
 
+	if (!wrapped && !len) {
+		return 0; /* keep the entry/jump tags until there is a kernel log to replace them */
+	}
 	if (len > head_sz + ring_sz) {
 		len = head_sz + ring_sz;
 	}
@@ -2177,17 +2445,70 @@ static int kernel_log_spans(struct span *sp)
  * A fresh snapshot into ramoops: the zone holds this run's log and nothing older, so every
  * snapshot replaces the one before. The watcher runs with its caches on; clean before a reset.
  */
+static void snapshot_spans(const struct span *sp, int n)
+{
+	struct span all[4];
+	int m = 0;
+
+	/* the loader's own report lines, ahead of the kernel's log */
+	if (keep_len) {
+		all[m++] = (struct span){ keep_buf, keep_len };
+	}
+	for (int i = 0; i < n && m < (int)(sizeof all / sizeof all[0]); i++) {
+		all[m++] = sp[i];
+	}
+	if (!m) {
+		return;
+	}
+	plog_reset();
+#if TRACE_TAGS
+	trace_marker();       /* keep the pre-XNU marker decision in later snapshots */
+#endif
+	save_log(all, m);
+	plog_flush();
+}
+
 static void snapshot_log(void)
 {
 	struct span sp[3];
 	int n = kernel_log_spans(sp);
 
-	if (!n) {
-		return;
-	}
-	plog_reset();
-	save_log(sp, n);
+	snapshot_spans(sp, n);
+}
+
+static void __attribute__((noreturn)) watcher_finish(const char *message)
+{
+	save_host_keep(&xsyms);
+	dbg_puts(message);
+	marker_set(MARK_DONE);
 	plog_flush();
+	reset_board();
+}
+
+static void __attribute__((noreturn)) watcher_finish_return(void)
+{
+	dcache_clean_range((uint64_t)&return_log, sizeof(return_log));
+	fbc.base = 0;
+	if (loader_return_log_valid(XNU_PHYS_BASE, XNU_MEM_SIZE, return_log.pa, return_log.len)) {
+		struct span sp = { (const volatile char *)return_log.pa, return_log.len };
+
+		snapshot_spans(&sp, 1);
+	} else {
+		snapshot_log();
+		dbg_puts("watcher: no valid returned log buffer\n");
+	}
+	dbg_puts("watcher: return reason ");
+	dbg_dec(return_log.reason);
+	dbg_puts(" code 0x");
+	dbg_hex(return_log.code, 16);
+	if (return_log.reason == 1) {
+		dbg_puts(" ELR 0x");
+		dbg_hex(return_log.elr, 16);
+		dbg_puts(" FAR 0x");
+		dbg_hex(return_log.far, 16);
+	}
+	dbg_putc('\n');
+	watcher_finish("=== watcher: XNU returned; resetting through LK ===\n");
 }
 
 /*
@@ -2213,12 +2534,21 @@ void watcher_main(void)
 	/* With no timeout the watcher lives as long as XNU does: only the periodic snapshots run. */
 	uint64_t end = XNU_WATCH_SECONDS ? dbg_ticks() + dbg_freq() * XNU_WATCH_SECONDS : 0;
 	uint64_t next_save = dbg_ticks() + dbg_freq() * XNU_LOG_SAVE_SECONDS;
-	while (!XNU_WATCH_SECONDS || dbg_ticks() < end) {
+	for (;;) {
 		dcache_clean_range((uint64_t)&xnu_back, 8);
-		if (xnu_back) {
+		enum loader_watch_action action = loader_watch_action(xnu_back, XNU_WATCH_SECONDS && dbg_ticks() >= end,
+		    XNU_RETURN_VIA_WATCHER);
+
+		if (action == WATCH_RETURN) {
+			watcher_finish_return();
+		}
+		if (action == WATCH_PARK) {
 			for (;;) {
 				__asm__ volatile("wfe");
 			}
+		}
+		if (action == WATCH_TIMEOUT) {
+			break;
 		}
 		if (XNU_LOG_SAVE_SECONDS && dbg_ticks() >= next_save) {
 			snapshot_log();
@@ -2226,14 +2556,12 @@ void watcher_main(void)
 		}
 		dbg_delay_ms(100);
 	}
-	dcache_clean_range((uint64_t)&xnu_back, 8);
-	if (xnu_back) {
-		for (;;) {
-			__asm__ volatile("wfe");
-		}
-	}
-
 	fbc.base = 0; /* the screen is XNU's: read it, do not draw on it */
+	if (XNU_RETURN_VIA_WATCHER) {
+		/* The return may race the deadline. Either way, avoid MMIO probes and page walks. */
+		snapshot_log();
+		watcher_finish("=== watcher: deadline expired; resetting through LK ===\n");
+	}
 	marker_set(MARK_DONE);
 	dbg_puts("\n=== watcher: XNU still running after " );
 	dbg_dec(XNU_WATCH_SECONDS);
@@ -2359,16 +2687,12 @@ void watcher_main(void)
 	}
 	dbg_puts("--- loader_log snapshot ---\n");
 	snapshot_log();
-	save_host_keep(&xsyms);
-	dbg_puts("=== end of watcher snapshot ===\n");
-	plog_flush();
-	psci_system_reset();
-	wdt_reset();
+	watcher_finish("=== end of watcher snapshot ===\n");
 }
 
 static void watcher_start(void)
 {
-	if (!XNU_WATCH_SECONDS && !XNU_LOG_SAVE_SECONDS) {
+	if (!XNU_WATCH_SECONDS && !XNU_LOG_SAVE_SECONDS && !XNU_RETURN_VIA_WATCHER) {
 		return;
 	}
 	watcher_started = 0;
@@ -2545,23 +2869,143 @@ static void touch_bring_up(void) {}
 
 /* ---- the big cores' clock ---- */
 
-#if BOARD_BIG_CORES_CLOCK
 /*
- * LK leaves the big cluster (Cortex-A75) at 1087 MHz with its rail at 800 mV. MediaTek's own table
- * for this chip (cpufreq_v1, mach/mt6768, "OPP table B") runs it at 1176 MHz at that very voltage,
- * so it goes there: no rail is touched. The cluster is still off while the loader runs -- XNU wakes
- * those cores later -- so nothing is executing on the PLL while it is reprogrammed.
- *
- * ARMPLL_CON1 (apmixedsys + 0x20c): bit 31 asks for the new value, bits 24..26 the post divider
- * (here /2), bits 0..21 the multiplier of 26 MHz / 2^14 -- the same write the vendor's GPU driver
- * makes to its PLL.
+ * ARMPLL_CON1 (apmixedsys + 0x20c/0x21c): bit 31 asks for a new value, bits 24..26 the post
+ * divider, bits 0..21 the multiplier of 26 MHz / 2^14. Reading them says what LK left the big and
+ * little clusters at, without writing anything; that is the first question when user space is
+ * slow, because this kernel has no CPU DVFS of its own.
  */
 #define APMIXED_BASE        0x1000c000ULL
-#define ARMPLL_CON1         0x20c
-#define BIG_MHZ             1176u
+#define ARMPLL_CON1         0x20c       /* MT6768's big cluster */
+#define ARMPLL_LITTLE_CON1  0x21c       /* MT6768's little cluster */
+#define ARMPLL_6785_BIG_CON1    0x214   /* MT6785: cpu6/7 (cpufreq_v1, ARMPLL_L) */
+#define ARMPLL_6785_LITTLE_CON1 0x204   /* MT6785: cpu0-5 (ARMPLL_LL) */
+#if BOARD_MT6785
+#define ARMPLL_REPORT_BIG     ARMPLL_6785_BIG_CON1
+#define ARMPLL_REPORT_LITTLE  ARMPLL_6785_LITTLE_CON1
+#else
+#define ARMPLL_REPORT_BIG     ARMPLL_CON1
+#define ARMPLL_REPORT_LITTLE  ARMPLL_LITTLE_CON1
+#endif
 
-static void big_cores_clock(void)
+static uint32_t
+armpll_mhz(uint32_t con1)
 {
+	uint32_t post = 1u << ((con1 >> 24) & 7u);
+
+	return (uint32_t)((uint64_t)(con1 & 0x3fffffu) * 26u / (1u << 14) / post);
+}
+
+/*
+ * MT6785's big cluster (Linux cpufreq_v1/src/mach/mt6785): cpu6/7 use VPROC1 and ARMPLL_L_CON1
+ * 0x214. The vendor table runs 2002 MHz at 1.100 V; the cluster is still off while the loader
+ * runs, so the PLL and its rail can be changed without anything executing on them.
+ */
+#define MT6359_VPROC1_DBG0  0x1726
+#define MT6359_VPROC1_ELR0  0x172e
+#define ARMPLL_L_CON1       0x214
+#define MCUCFG_CKDIV1_L     0x0c53a2a4u
+
+static uint32_t
+vproc_uv(uint16_t selector)
+{
+	return 400000u + (selector & 0x7fu) * 6250u;
+}
+
+#if BOARD_BIG_CPU_MHZ
+static void
+big_cpu_clock(void)
+{
+	const uint32_t target_uv = BOARD_BIG_CPU_UV;
+	uint16_t dbg = 0, elr = 0, target_sel;
+	uint32_t con1, dds, back, ckdiv;
+	bool raised = false;
+
+	if (target_uv < 400000u || target_uv > 1193750u || (target_uv - 400000u) % 6250u) {
+		out("cpu: bad BOARD_BIG_CPU_UV\n");
+		return;
+	}
+	target_sel = (uint16_t)((target_uv - 400000u) / 6250u);
+	if (!pwrap_read(MT6359_VPROC1_DBG0, &dbg) || !pwrap_read(MT6359_VPROC1_ELR0, &elr)) {
+		out("cpu: the PMIC does not answer; big cluster left as LK set it\n");
+		return;
+	}
+	con1 = rd32(APMIXED_BASE + ARMPLL_L_CON1);
+	out("cpu: big ");
+	out_dec(armpll_mhz(con1));
+	out(" MHz at ");
+	out_dec(vproc_uv(dbg) / 1000);
+	out(" mV -> ");
+	out_dec(BOARD_BIG_CPU_MHZ);
+	out(" MHz at ");
+	out_dec(target_uv / 1000);
+	out(" mV\n");
+	if ((dbg & 0x7fu) < target_sel) {
+		uint16_t new_elr = (elr & ~0x7fu) | target_sel;
+
+		if (!pwrap_write(MT6359_VPROC1_ELR0, new_elr)) {
+			out("cpu: VPROC1 write failed; big cluster left as LK set it\n");
+			return;
+		}
+		for (int i = 0; i < 20; i++) {
+			dbg_delay_ms(1);
+			if (pwrap_read(MT6359_VPROC1_DBG0, &dbg) && (dbg & 0x7fu) >= target_sel) {
+				raised = true;
+				break;
+			}
+		}
+		if (!raised) {
+			(void)pwrap_write(MT6359_VPROC1_ELR0, elr);
+			out("cpu: VPROC1 did not reach the target; restored\n");
+			return;
+		}
+	}
+	dds = ((uint32_t)BOARD_BIG_CPU_MHZ << 14) / 26u;
+	back = (con1 & ~0x3fffffu & ~(7u << 24)) | (dds & 0x3fffffu) | (1u << 31);
+	wr32(APMIXED_BASE + ARMPLL_L_CON1, back);
+	__asm__ volatile("dsb sy");
+	dbg_delay_us(20);
+	back = rd32(APMIXED_BASE + ARMPLL_L_CON1);
+	if ((back & 0x3fffffu) != (dds & 0x3fffffu) || ((back >> 24) & 7u) != 0) {
+		wr32(APMIXED_BASE + ARMPLL_L_CON1, con1);
+		if (raised) {
+			(void)pwrap_write(MT6359_VPROC1_ELR0, elr);
+		}
+		out("cpu: ARMPLL_L readback mismatch; restored\n");
+		return;
+	}
+	/* The cluster's own divider; 8 is /1 (Linux pll_to_clk()). */
+	ckdiv = rd32(MCUCFG_CKDIV1_L);
+	wr32(MCUCFG_CKDIV1_L, (ckdiv & ~(0x1fu << 17)) | (8u << 17));
+	__asm__ volatile("dsb sy");
+	back = rd32(APMIXED_BASE + ARMPLL_L_CON1);
+	out("cpu: big now ");
+	out_dec(armpll_mhz(back));
+	out(" MHz, CKDIV1_L ");
+	out_hex((rd32(MCUCFG_CKDIV1_L) >> 17) & 0x1fu);
+	out("\n");
+}
+#else
+static void big_cpu_clock(void) {}
+#endif
+
+static void
+big_cores_clock(void)
+{
+	out("cpu clocks: big ");
+	out_dec(armpll_mhz(rd32(APMIXED_BASE + ARMPLL_REPORT_BIG)));
+	out(" MHz, little ");
+	out_dec(armpll_mhz(rd32(APMIXED_BASE + ARMPLL_REPORT_LITTLE)));
+	out(" MHz (read-only)\n");
+	big_cpu_clock();
+#if BOARD_BIG_CORES_CLOCK
+#define BIG_MHZ             1176u
+	/*
+	 * LK leaves the big cluster (Cortex-A75) at 1087 MHz with its rail at 800 mV. MediaTek's own
+	 * table for this chip (cpufreq_v1, mach/mt6768, "OPP table B") runs it at 1176 MHz at that
+	 * very voltage, so it goes there: no rail is touched. The cluster is still off while the
+	 * loader runs -- XNU wakes those cores later -- so nothing executes on the PLL meanwhile.
+	 */
 	uint32_t before = rd32(APMIXED_BASE + ARMPLL_CON1), post = (before >> 24) & 7u;
 	uint32_t pcw = (uint32_t)(((uint64_t)BIG_MHZ << post) * 16384u / 26u);
 
@@ -2572,15 +3016,12 @@ static void big_cores_clock(void)
 	__asm__ volatile("dsb sy");
 	dbg_delay_us(20);
 	out("big cores: ");
-	out_dec((uint32_t)(((26ull * (before & 0x3fffffu)) >> 14) >> post));
+	out_dec(armpll_mhz(before));
 	out(" -> ");
-	out_dec((uint32_t)(((26ull * (rd32(APMIXED_BASE + ARMPLL_CON1) & 0x3fffffu)) >> 14) >> post));
+	out_dec(armpll_mhz(rd32(APMIXED_BASE + ARMPLL_CON1)));
 	out(" MHz at the same 800 mV\n");
-}
-#else
-/* This board's OPP table is not the MT6768's: leave the clocks LK set. */
-static void big_cores_clock(void) {}
 #endif
+}
 
 static void __attribute__((noreturn)) run_xnu(void)
 {
@@ -2605,16 +3046,28 @@ static void __attribute__((noreturn)) run_xnu(void)
 		chain_android();
 	}
 
+	out("run_xnu: parsing the payload\n");
 	if (!parse_payload(&pi)) {
 		out("ERROR: no XNU payload in this image\n");
 		dbg_delay_ms(5000);
 		chain_android();
 	}
+	firmware_from_bootimg(&pi);
 	out("XNU kernel ");
 	out_dec(pi.kernel_size);
 	out(" bytes, ramdisk ");
 	out_dec(pi.ramdisk_size);
 	out(" bytes\n");
+	out("payload: firmware mcu ");
+	out_dec(pi.firmware_size[0]);
+	out(", bt ");
+	out_dec(pi.firmware_size[1]);
+	out(", wifi ");
+	out_dec(pi.firmware_size[2]);
+	out(", mcupatch ");
+	out_dec(pi.firmware_size[3]);
+	out("\n");
+	out("kernel: loading segments\n");
 #if BISECT_AT == 7
 	trace_tag("R1 payload parsed");
 	bisect_park();
@@ -2794,8 +3247,75 @@ static void __attribute__((noreturn)) run_xnu(void)
 	bisect_park();
 #endif
 
-	uint64_t dt_pa = sys_size ? sys_pa + sys_span : rd_pa + rd_size;
+	/*
+	 * The CONNSYS ROM patches go next, in one table the kernel finds through consys_fw_pa=.
+	 * The table is 72 bytes, so the first file starts at the next 64-byte boundary; every file
+	 * is 16-aligned.
+	 */
+	uint64_t fw_pa = 0;
+	uint64_t next_pa = sys_size ? sys_pa + sys_span : rd_pa + rd_size;
+
+	if (pi.firmware[0] || pi.firmware[1] || pi.firmware[2] || pi.firmware[3] || pi.firmware[4]) {
+		struct fw_table *ft = (struct fw_table *)((next_pa + 15) & ~15ull);
+		uint64_t blob = ((uint64_t)(ft + 1) + 63) & ~63ull;
+		uint32_t count = 0;
+
+		memset(ft, 0, sizeof(*ft));
+		ft->magic = FW_TABLE_MAGIC;
+		out("firmware: table at ");
+		out_hex((uint64_t)(uintptr_t)ft);
+		out(", blobs from ");
+		out_hex(blob);
+		out("\n");
+		for (unsigned i = 0; i < 5; i++) {
+			if (!pi.firmware[i]) {
+				continue;
+			}
+			if (pi.firmware_size[i] <= 48) {
+				out("firmware: ");
+				out(firmware_names[i]);
+				out(" is too short, left out\n");
+				continue;
+			}
+			ft->entry[count].id = i + 1;
+			ft->entry[count].pa = (uint32_t)blob;
+			ft->entry[count].size = pi.firmware_size[i];
+			out("firmware: copying ");
+			out(firmware_names[i]);
+			out(" from ");
+			out_hex((uint64_t)(uintptr_t)pi.firmware[i]);
+			out(" to ");
+			out_hex(blob);
+			out("\n");
+			memcpy((void *)blob, pi.firmware[i], pi.firmware_size[i]);
+			out("firmware: ");
+			out(firmware_names[i]);
+			out(" ");
+			out_dec(pi.firmware_size[i]);
+			out(" B at ");
+			out_hex(blob);
+			out("\n");
+			blob = (blob + pi.firmware_size[i] + 15) & ~15ull;
+			count++;
+		}
+		if (count) {
+			ft->count = count;
+			fw_pa = (uint64_t)(uintptr_t)ft;
+			next_pa = blob;
+			out("firmware table: ");
+			out_dec(count);
+			out(" file(s) at ");
+			out_hex(fw_pa);
+			out("\n");
+		}
+	}
+	uint64_t dt_pa = (next_pa + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
 	uint32_t dt_len = build_device_tree(dt_pa, rd_pa, rd_size, sys_pa, sys_span);
+	out("dt: ");
+	out_dec(dt_len);
+	out(" bytes at ");
+	out_hex(dt_pa);
+	out("\n");
 #if BISECT_AT == 10
 	trace_tag("R4 dt built");
 	bisect_park();
@@ -2821,24 +3341,29 @@ static void __attribute__((noreturn)) run_xnu(void)
 	ba->video.v_height = PANEL_H;
 	ba->video.v_depth = 32;
 	memcpy(ba->commandLine, XNU_BOOT_ARGS, sizeof(XNU_BOOT_ARGS));
+	uint32_t used = sizeof(XNU_BOOT_ARGS) - 1;
 	/* the kernel's version, for sysctl kern.hakios.version and its log, as xnuloader gives it (one word) */
 	if (pi.kernel_version != NULL) {
 		static const char prefix[] = " hakios_kver=";
-		uint32_t n = sizeof(XNU_BOOT_ARGS) - 1, len = 0;
+		uint32_t len = 0;
 
 		while (pi.kernel_version[len] != 0 && pi.kernel_version[len] != ' ' && len < 128) {
 			len++;
 		}
-		if (n + sizeof(prefix) - 1 + len < BOOT_LINE_LENGTH) {
-			memcpy(ba->commandLine + n, prefix, sizeof(prefix) - 1);
-			memcpy(ba->commandLine + n + sizeof(prefix) - 1, pi.kernel_version, len);
-			ba->commandLine[n + sizeof(prefix) - 1 + len] = 0;
+		if (used + sizeof(prefix) - 1 + len < BOOT_LINE_LENGTH) {
+			memcpy(ba->commandLine + used, prefix, sizeof(prefix) - 1);
+			memcpy(ba->commandLine + used + sizeof(prefix) - 1, pi.kernel_version, len);
+			used += sizeof(prefix) - 1 + len;
+			ba->commandLine[used] = 0;
 			out("kernel.ver=");
 			for (uint32_t i = 0; i < len; i++) {
 				out_putc(pi.kernel_version[i]);
 			}
 			out("\n");
 		}
+	}
+	if (fw_pa != 0) {
+		used = boot_arg_hex(ba->commandLine, used, "consys_fw_pa", fw_pa);
 	}
 
 	out("md0 ");
@@ -2848,7 +3373,9 @@ static void __attribute__((noreturn)) run_xnu(void)
 	if (sys_size) {
 		out_hex(rd_pa);
 	}
-	out("\nboot-args: " XNU_BOOT_ARGS "\nframebuffer ");
+	out("\nboot-args: ");
+	out(ba->commandLine);
+	out("\nframebuffer ");
 	out_hex(fb_base);
 	out(" pitch ");
 	out_dec(fb_pitch);
@@ -2957,6 +3484,9 @@ static void __attribute__((noreturn)) run_xnu(void)
 #endif
 #endif
 	marker_set(MARK_RUNNING);
+	if (XNU_IMAGE_EPOCH || XNU_RETURN_VIA_WATCHER) {
+		marker_flush();
+	}
 	jump_to_kernel(kva_to_pa(entry_va), ba_pa);
 	__builtin_unreachable();
 }
@@ -3601,7 +4131,6 @@ static int boot_choice(void)
 #if BOARD_MT6785
 #include "mtkmali6785.h"
 #else
-#include "mtkpwrap.h"
 #include "mtkmali.h"
 #endif
 
@@ -4422,6 +4951,12 @@ void mtkloader_main(uint64_t dtb)
 	dbg_puts("== entrytag: mtkloader_main entered ==\n");
 #endif
 	uint32_t mark = marker_get();
+	enum loader_marker_action action = loader_marker_action(mark, XNU_IMAGE_EPOCH, XNU_RETURN_VIA_WATCHER);
+#if TRACE_TAGS
+	entry_marker = mark;
+	trace_marker();
+	plog_flush();
+#endif
 #if LOADER_ENTRYTAG
 	dbg_puts("== entrytag: marker_get returned ==\n");
 #endif
@@ -4430,8 +4965,10 @@ void mtkloader_main(uint64_t dtb)
 	dbg_puts("stage bands: marker_get() returned\n");
 #endif
 	wdt_disable();
-#if BISECT_AT == 1
+#if TRACE_TAGS
 	trace_tag("PW after wdt_disable");
+#endif
+#if BISECT_AT == 1
 	bisect_park();
 #endif
 #if LOADER_ENTRYTAG
@@ -4442,6 +4979,13 @@ void mtkloader_main(uint64_t dtb)
 	dbg_puts("stage bands: wdt_disable() returned\n");
 #endif
 	lk_dtb = dtb;
+	if ((XNU_IMAGE_EPOCH || XNU_RETURN_VIA_WATCHER) && action == LOADER_CHAIN) {
+		/* Do not touch OVL or stale XNU page tables just to hand LK's Android image back. */
+#if TRACE_TAGS
+		trace_tag("PC chain after reset");
+#endif
+		chain_android();
+	}
 
 #if MARKER_CLEAR
 	/*
@@ -4492,6 +5036,9 @@ void mtkloader_main(uint64_t dtb)
 #if LOADER_ENTRYTAG
 	dbg_puts("== entrytag: display ready ==\n");
 #endif
+#if TRACE_TAGS
+	trace_tag("PD display prepared");
+#endif
 
 #if LOADER_SELFTEST
 	{
@@ -4525,17 +5072,19 @@ void mtkloader_main(uint64_t dtb)
 	chain_android();
 #endif
 
-	if (mark == MARK_DONE) {
+	if (action == LOADER_CHAIN) {
 		/* XNU's log was saved when it came back; leave ramoops as it is. Consume the word:
 		 * otherwise every later boot -- a new test image, say -- would chain Android again
 		 * instead of running. */
-		marker_set(0);
 		chain_android();
 	}
-	if (mark == MARK_RUNNING) {
+	if (action == LOADER_RESCUE) {
 		/* XNU never came back. rescue_log() reads its static log through the same payload's
 		 * symbols; clear the marker only after that returns, so a crash in the rescue leaves
 		 * it set and the next boot tries again. */
+#if TRACE_TAGS
+		trace_tag("PR before rescue_log");
+#endif
 		rescue_log();
 		marker_set(0);
 		dbg_delay_ms(5000);
@@ -4547,7 +5096,16 @@ void mtkloader_main(uint64_t dtb)
 	bisect_park();
 #endif
 	plog_reset();
+	plog_flush();           /* the zone is this run's from here, even without TRACE_TAGS' first tag */
+	/*
+	 * Every finished line goes to DRAM from here on. A hang before watcher_start() (payload
+	 * parse, the system image, the firmware blobs, the device tree) would otherwise leave the
+	 * ring only in the cache: a manual reset loses it and the zone still reads as the last
+	 * run's. The watcher is not up yet at those steps, so this is the only copy that survives.
+	 */
+	plog_eager = 1;
 #if TRACE_TAGS
+	trace_marker();
 	trace_tag("P1 after plog_reset");
 #endif
 #if BISECT_AT == 3
@@ -4605,5 +5163,40 @@ void mtkloader_main(uint64_t dtb)
 	out_hex(dtb);
 	out("\n");
 	connsys_dt_report(dtb);         /* Wi-Fi step 1: what Android's tree says of CONNSYS (mtkconnsys.h) */
+#if CONNSYS_EMI_SETUP || CONNSYS_POWER_ON || CONNSYS_AP_DUMP || CONNSYS_AP_CYCLE
+	keep_begin();                   /* the watcher's snapshot must still show this report */
+#endif
+#if CONNSYS_EMI_SETUP
+	connsys_emi_setup();            /* the firmware's EMI window and remap; then XNU, as usual */
+#endif
+#if CONNSYS_POWER_ON
+	plog_eager = 1;                 /* a hung power-on must still leave its last line in ramoops */
+	connsys_power_on_report();      /* vendor-order power-on, chip IDs, vendor off, restore (mtkconnsys.h) */
+	plog_eager = 0;
+#endif
+#if CONNSYS_AP_DUMP || CONNSYS_AP_CYCLE || CONNSYS_POWER_ON
+#if CONNSYS_AP_DUMP
+	connsys_ap_report();            /* the AP-side switch and bus protection, read-only (mtkconnsys.h) */
+#endif
+#if CONNSYS_AP_CYCLE
+	connsys_ap_cycle_report();      /* the kernel's guarded round trip, run from here */
+#if CONNSYS_AP_DUMP
+	connsys_ap_report();            /* what it left behind */
+#endif
+#endif
+#if CONNSYS_EMI_SETUP || CONNSYS_POWER_ON || CONNSYS_AP_DUMP || CONNSYS_AP_CYCLE
+	keep_end();
+#endif
+#if CONNSYS_PARK
+	out("\n== parked: photograph this; reset with Power + Volume Down ==\n");
+	plog_flush();
+	for (;;) {
+		__asm__ volatile("wfe");
+	}
+#else
+	out("\n== CONNSYS done; on to XNU, the watcher saves this report ==\n");
+	plog_flush();
+#endif
+#endif
 	run_xnu();
 }

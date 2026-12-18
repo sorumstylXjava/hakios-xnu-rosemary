@@ -70,15 +70,19 @@ say(const char *format, ...)
 }
 
 /*
- * Boot-arg touch_lat=1: a line for every turn of SpringBoard's main run loop -- when it woke up (a
- * touch, a timer, the display link ...), when CoreAnimation's commit of what that turn changed
- * began and when it was done (our observers just before and after its own, of order 2000000), in
- * microseconds of mach_absolute_time, as the other "tl:" lines (tools/latency.py, tools/frames.py):
+ * Boot-arg touch_lat=1: a turn of SpringBoard's main run loop -- when it woke up (a touch, a timer,
+ * the display link ...), when CoreAnimation's commit of what that turn changed began and when it
+ * was done (our observers just before and after its own, of order 2000000), in microseconds of
+ * mach_absolute_time, as the other "tl:" lines (tools/latency.py, tools/frames.py):
  *   tl: a WOKE COMMIT DONE
- * (a commit with nothing in it takes some microseconds; one that sends changes, a good deal more)
+ * Only a turn whose commit did work or that slept a long time is written: a busy board turns the
+ * loop thousands of times a second with empty commits, and one line each floods the 256 KB pstore
+ * console until the touch and frame lines are gone. The first turn is always written (last_done 0).
  */
 #define CA_COMMIT_ORDER 2000000
-static uint64_t main_woke, commit_began;
+#define SLOW_COMMIT_US 2000
+#define LONG_SLEEP_US  16000
+static uint64_t main_woke, commit_began, last_done;
 static mach_timebase_info_data_t timebase;
 
 static uint64_t
@@ -95,7 +99,12 @@ main_loop_turn(__unused CFRunLoopObserverRef observer, CFRunLoopActivity activit
 	} else if (activity == kCFRunLoopBeforeWaiting && info == NULL) {
 		commit_began = now_us();
 	} else if (activity == kCFRunLoopBeforeWaiting && main_woke != 0) {
-		say("tl: a %llu %llu %llu\n", main_woke, commit_began, now_us());
+		uint64_t done = now_us();
+
+		if (done - commit_began >= SLOW_COMMIT_US || main_woke - last_done >= LONG_SLEEP_US) {
+			say("tl: a %llu %llu %llu\n", main_woke, commit_began, done);
+		}
+		last_done = done;
 		main_woke = 0;
 	}
 }
@@ -349,6 +358,44 @@ static void (*original_update_service_item)(id self, SEL sel, long item, void *d
     void *g3, void *s3, void *g4, void *s4);
 
 /*
+ * What a status-bar data object holds as text: every NSString ivar, said once per object. Used to
+ * name what the red double-height bar of 2026-12-12 (a lock and "r:45028538") is, without guessing
+ * at a selector: the object is walked, not messaged.
+ */
+static void
+dump_strings(const char *what, id object)
+{
+	unsigned count = 0;
+	Ivar *ivars;
+
+	if (object == NULL) {
+		return;
+	}
+	ivars = class_copyIvarList(object_getClass(object), &count);
+	for (unsigned i = 0; i < count; i++) {
+		const char *type = ivar_getTypeEncoding(ivars[i]);
+		const char *name = ivar_getName(ivars[i]);
+
+		if (type != NULL && type[0] == '@') {
+			id value = object_getIvar(object, ivars[i]);
+
+			if (value != NULL && CFGetTypeID((CFTypeRef) value) == CFStringGetTypeID()) {
+				char text[96];
+				CFIndex used = 0;
+
+				if (CFStringGetCString((CFStringRef) value, text, sizeof(text), kCFStringEncodingUTF8)) {
+					used = 1;
+				}
+				say("hakios: status: %s %s = \"%s\" (%s)\n", what, name, used ? text : "?", object_getClassName(value));
+			}
+		}
+	}
+	if (ivars != NULL) {
+		free(ivars);
+	}
+}
+
+/*
  * The service item ("No SIM", the network's name): once the kernel's modem is registered, the
  * network's name (sysctl kern.hakios.cellular_operator) goes in through the item's string setter
  * and the item is switched on.
@@ -367,6 +414,20 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
 		original_update_service_item(self, sel, item, data, sim, other, g1, s1, g2, s2, g3, s3, g4, s4);
 	}
 	sysctlbyname("kern.hakios.cellular_operator", name, &size, NULL, 0);
+	{
+		static int dumped;
+		if (dumped++ < 2) {
+			dump_strings("data", data);
+			dump_strings("item", self);
+		}
+	}
+	if (registered <= 0) {
+		/* No modem in this kernel: keep the carrier/roaming item off (the red bar of 2026-12-12) */
+		if (data != NULL) {
+			((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, NO);
+		}
+		return;
+	}
 	if (said++ < 4) {
 		say("hakios: cellular: service item %ld: data %p, SIM info %p, other %p; string getter %p setter %p, content type getter %p "
 		    "setter %p; the kernel's network \"%s\"\n", item, data, (void *)sim, (void *)other, g1, s1, g3, s3, name);

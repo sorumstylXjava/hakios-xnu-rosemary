@@ -285,6 +285,9 @@ struct eagl {
 	bool vblur_bound;               /* a draw of ours has textures of its own on units 2 to 5 */
 	unsigned unit;                  /* the texture unit being spoken of */
 	GLuint bound[8];                /* the 2D texture bound to each of the first units */
+	/* (glDeleteTextures put off by a frame: see dead_flush()) */
+	GLuint dead[64];
+	unsigned dead_count;
 	const GLfloat *matrix;          /* where CoreAnimation keeps the matrix it gives its programs */
 	struct {
 		const void *pointer;
@@ -967,6 +970,57 @@ show_texture(struct eagl *e, struct image *image)
 	free(pixels);
 }
 
+/*
+ * glDeleteTextures put off by a frame. The driver frees a texture by waiting for the last job that
+ * named it, and a texture of the frame just drawn is still in one: deleting it inside the next
+ * frame's time waited for the GPU there (37 ms in a Settings-to-Safari switch). What the frame
+ * before gave up is deleted when the next frame begins, by which time the display has taken the
+ * picture and the job is done. Mesa may give a deleted name out again (shared->ReuseGLNames), so a
+ * name that is bound or attached again is taken back off the list -- that is a name made anew.
+ */
+static void
+dead_flush(struct eagl *e)
+{
+	GLuint names[sizeof(e->dead) / sizeof(e->dead[0])];
+	unsigned count = e->dead_count;
+	uint64_t began;
+
+	if (count == 0) {
+		return;
+	}
+	memcpy(names, e->dead, count * sizeof(names[0]));
+	e->dead_count = 0;
+	began = now_us();
+	glDeleteTextures((GLsizei) count, names);
+	if (slow_calls_us != 0 && now_us() - began >= slow_calls_us) {
+		say("tl: slow glDeleteTextures %llu at %llu, frame %u (put off, %u at once)\n", now_us() - began, now_us(),
+		    e->frames + 1, count);
+	}
+}
+
+static void
+dead_keep(struct eagl *e, GLuint name)
+{
+	for (unsigned i = 0; i < e->dead_count; i++) {
+		if (e->dead[i] == name) {
+			e->dead[i] = e->dead[--e->dead_count];
+			return;
+		}
+	}
+}
+
+static void
+dead_add(struct eagl *e, GLuint name)
+{
+	if (name == 0) {
+		return;
+	}
+	if (e->dead_count == sizeof(e->dead) / sizeof(e->dead[0])) {
+		dead_flush(e);
+	}
+	e->dead[e->dead_count++] = name;
+}
+
 /* Before the first drawing of a frame: the textures whose IOSurfaces somebody has written to since. */
 static void
 frame_begin(struct eagl *e)
@@ -977,6 +1031,7 @@ frame_begin(struct eagl *e)
 	if (e->in_frame) {
 		return;
 	}
+	dead_flush(e);          /* (what the frame before gave up; the GPU is done with it) */
 	e->in_frame = true;
 	e->began = now_us();
 	eagl_tracing = e->frames + 1 >= trace_first && e->frames + 1 <= trace_last;
@@ -1193,6 +1248,7 @@ my_glBindTexture(void *context, GLenum target, GLuint texture)
 	struct image *image;
 
 	EAGL_ENTER(e, 0x30);
+	dead_keep(e, texture);          /* (a name given out again: not to be deleted at the next frame) */
 	if (eagl_tracing) {
 		eagl_trace("glBindTexture(%#x, %u)\n", target, texture);
 	}
@@ -3185,6 +3241,7 @@ my_glFinish(void *context)
 	}
 	clear_now(e);
 	glFinish();
+	dead_flush(e);          /* (the GPU is done: what was put off can go now, without a wait) */
 	frame_end(e, true);
 	EAGL_LEAVE(e, 0x2d0);
 }
@@ -3218,6 +3275,7 @@ my_glFinishObjectAPPLE(void *context, GLenum object, GLint name)
 	EAGL_ENTER(e, 0xeb8);
 	clear_now(e);
 	glFinish();
+	dead_flush(e);
 	frame_end(e, true);
 	EAGL_LEAVE(e, 0xeb8);
 }
@@ -3236,8 +3294,8 @@ my_glDeleteTextures(void *context, GLsizei n, const GLuint *textures)
 		if (textures[i] == e->colour) {
 			e->colour = 0;          /* (a texture that is deleted leaves the framebuffer bound) */
 		}
+		dead_add(e, textures[i]);       /* (given back at the next frame: see dead_flush()) */
 	}
-	glDeleteTextures(n, textures);
 	EAGL_LEAVE(e, 0x1e0);
 }
 
@@ -3547,6 +3605,7 @@ my_glFramebufferTexture2D(void *context, GLenum target, GLenum attachment, GLenu
 	struct eagl *e = context;
 
 	EAGL_ENTER(e, 0x1530);
+	dead_keep(e, texture);
 	clear_now(e);
 	if (attachment == GL_COLOR_ATTACHMENT0 && target != GL_READ_FRAMEBUFFER) {
 		e->colour = texture;

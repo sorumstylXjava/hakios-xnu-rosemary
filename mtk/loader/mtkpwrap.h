@@ -71,7 +71,7 @@ static int pwrap_write(uint32_t reg, uint16_t value)
 #define MT6358_LDO_VSRAM_GPU_DBG1 0x1be4
 #define MT6358_LDO_VSRAM_CON3     0x1bf4  /* bits 6..0: VSRAM_GPU's voltage */
 
-static uint32_t mt6358_millivolts(uint16_t selector)
+static __attribute__((unused)) uint32_t mt6358_millivolts(uint16_t selector)
 {
 	return 500 + ((selector & 0x7fu) * 625u) / 100u;
 }

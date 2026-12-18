@@ -163,12 +163,17 @@ struct drm_panfrost_madvise {
 
 #define MALI_BUFFERS            4096
 #define MALI_BUFFER_MAX         (256ull << 20)
+#define MALI_POOL               3
+#define MALI_POOL_SIZE          (11ull << 20)
 
 struct mali_buffer {
 	IOMemoryDescriptor * memory;            /* made here, or the pixels of an IOSurface (`surface`) */
 	MiniIOSurface * surface;
 	uint64_t address, size;
 	uint64_t last_seq;                      /* the last job given it (kPanfrostSubmit's bo_handles) */
+	uint32_t cached;                        /* a large BO kept for the next texture of its size */
+	uint32_t pooled;                        /* one of the full-screen BOs reserved at start */
+	uint32_t from_pool;                     /* handed out from that pool, return it there */
 };
 
 static IOLock * gMaliLock;
@@ -226,10 +231,13 @@ class HakiosMaliUserClient : public IOUserClient
 
 	struct mali_buffer *    fBuffers;               /* handle n is fBuffers[n - 1] */
 	uint32_t                fNextBuffer;
+	uint32_t                fCached;                /* how many of them are kept for reuse */
+	uint64_t                fCachedBytes;
+	uint32_t                fCreates, fCacheHits, fCacheMisses;
 	uint32_t                fSubmits, fFailed, fRequests;
 
 	struct mali_buffer * buffer(uint32_t handle);
-	void freeBuffer(struct mali_buffer * b);
+	void freeBuffer(struct mali_buffer * b, bool keep);
 	IOReturn createBO(struct drm_panfrost_create_bo * request);
 	struct mali_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t * handle);
 	IOReturn surfaceBuffer(struct hakios_surface * request);
@@ -255,7 +263,38 @@ HakiosMaliUserClient::start(IOService * provider)
 	IOLog("HakiosMali: a client opened the GPU\n");
 	OSIncrementAtomic((SInt32 *) &gMaliClients);
 	fBuffers = IONewZero(struct mali_buffer, MALI_BUFFERS);
-	return fBuffers != NULL;
+	if (fBuffers == NULL) {
+		return false;
+	}
+	/*
+	 * Reserve three full-screen BOs before CoreAnimation starts: the Settings/Safari switch
+	 * keeps three 1080x2400 snapshots alive at once, and making them on the spot costs 10 to
+	 * 17 ms each. They are handed out instead of being allocated, and return here on close.
+	 */
+	IOLockLock(gMaliLock);
+	unsigned pool = 0;
+	for (; pool < MALI_POOL; pool++) {
+		IOBufferMemoryDescriptor * pool_memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache,
+		    (vm_size_t) MALI_POOL_SIZE, PAGE_SIZE);
+		uint32_t pool_handle = 0;
+		struct mali_buffer * pool_buffer;
+
+		if (pool_memory == NULL) {
+			break;
+		}
+		pool_buffer = newBuffer(pool_memory, 0, MALI_POOL_SIZE, &pool_handle);
+		if (pool_buffer == NULL) {
+			pool_memory->release();
+			break;
+		}
+		pool_buffer->memory = pool_memory;
+		pool_buffer->pooled = 1;
+	}
+	IOLockUnlock(gMaliLock);
+	IOLog("HakiosMali: %u full-screen BOs reserved (%llu bytes each)\n", pool,
+	    (unsigned long long) MALI_POOL_SIZE);
+	return true;
 }
 
 struct mali_buffer *
@@ -267,13 +306,36 @@ HakiosMaliUserClient::buffer(uint32_t handle)
 	return &fBuffers[handle - 1];
 }
 
-/* With the lock held. No job can still be using it: every job has finished before its call returned. */
+/*
+ * With the lock held. No job can still be using it: every job has finished before its call returned.
+ * A large ordinary BO is kept (keep) with its GPU pages, because CoreAnimation makes and drops the
+ * same 2.6 MB textures again and again and each mapping cost 2.5 to 7.5 ms. Its contents are
+ * undefined when it is handed out again, as a GL texture's are until it is written.
+ */
 void
-HakiosMaliUserClient::freeBuffer(struct mali_buffer * b)
+HakiosMaliUserClient::freeBuffer(struct mali_buffer * b, bool keep)
 {
 	/* not while a job queued or running may still use it (jobs are run in a queue now) */
 	if (b->last_seq != 0) {
 		(void)hakios_mali_wait(b->last_seq, 2ull * NSEC_PER_SEC);
+	}
+	if (keep && b->from_pool) {
+		b->from_pool = 0;
+		b->pooled = 1;
+		b->last_seq = 0;
+		return;
+	}
+	/*
+	 * Keep the big ones: CoreAnimation's 1080x2400 snapshots cost 9 to 19 ms to make and are
+	 * dropped on every screen change. Small textures are cheap and would only fill the cache.
+	 */
+	if (keep && b->surface == NULL && b->size >= (1u << 20) && b->size <= (16u << 20) && fCached < 16 &&
+	    fCachedBytes + b->size <= (128u << 20)) {
+		b->cached = 1;
+		b->last_seq = 0;
+		fCached++;
+		fCachedBytes += b->size;
+		return;
 	}
 	hakios_mali_unmap(b->address, b->size);
 	b->memory->release();
@@ -338,19 +400,61 @@ IOReturn
 HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
 {
 	uint64_t size = round_page_64(request->size);
+	uint64_t alloc = (size + (256u << 10) - 1) & ~((uint64_t)(256u << 10) - 1);
 	IOBufferMemoryDescriptor * memory;
-	struct mali_buffer * b;
+	struct mali_buffer * b = NULL, * best = NULL, * pooled = NULL;
 
-	if (size == 0 || size > MALI_BUFFER_MAX) {
+	if (size == 0 || alloc > MALI_BUFFER_MAX) {
 		return kIOReturnBadArgument;
 	}
+	/*
+	 * CoreAnimation's textures for a transition change size by a few pixels from frame to
+	 * frame, so an exact match misses. Reuse the smallest kept BO that is at least this big and
+	 * within one 256 KB class, and keep the larger mapping for the next one.
+	 */
+	for (uint32_t i = 0; i < MALI_BUFFERS; i++) {
+		struct mali_buffer * c = &fBuffers[i];
+
+		if (c->cached && c->memory != NULL && c->surface == NULL && c->size >= size &&
+		    (best == NULL || c->size < best->size)) {
+			best = c;
+		}
+	}
+	for (uint32_t i = 0; i < MALI_BUFFERS; i++) {
+		struct mali_buffer * c = &fBuffers[i];
+
+		if (c->pooled && c->memory != NULL && c->surface == NULL && c->size >= size &&
+		    (pooled == NULL || c->size < pooled->size)) {
+			pooled = c;
+		}
+	}
+	if (pooled != NULL) {
+		pooled->pooled = 0;
+		pooled->from_pool = 1;
+		fCacheHits++;
+		request->handle = (uint32_t)(pooled - fBuffers) + 1;
+		request->offset = pooled->address;
+		hakios_mali_tag(pooled->address, 1, 0, 0, 0, 0, 0);
+		goto counted;
+	}
+	if (best != NULL) {
+		best->cached = 0;
+		fCached--;
+		fCachedBytes -= best->size;
+		fCacheHits++;
+		request->handle = (uint32_t)(best - fBuffers) + 1;
+		request->offset = best->address;
+		hakios_mali_tag(best->address, 1, 0, 0, 0, 0, 0);
+		goto counted;
+	}
+	fCacheMisses++;
 	memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
-	    kIOMapWriteCombineCache, (vm_size_t) size, PAGE_SIZE);
+	    kIOMapWriteCombineCache, (vm_size_t) alloc, PAGE_SIZE);
 	if (memory == NULL) {
-		IOLog("HakiosMali: no memory for a buffer of %llu bytes\n", size);
+		IOLog("HakiosMali: no memory for a buffer of %llu bytes\n", alloc);
 		return kIOReturnNoMemory;
 	}
-	b = newBuffer(memory, 0, size, &request->handle);
+	b = newBuffer(memory, 0, alloc, &request->handle);
 	if (b == NULL) {
 		memory->release();
 		return kIOReturnNoMemory;
@@ -358,6 +462,13 @@ HakiosMaliUserClient::createBO(struct drm_panfrost_create_bo * request)
 	b->memory = memory;
 	request->offset = b->address;
 	hakios_mali_tag(b->address, 1, 0, 0, 0, 0, 0);
+counted:
+	if (++fCreates % 256 == 0) {
+		hakios_keep("HakiosMali: BO cache %u hits, %u misses, %u kept, %llu bytes", fCacheHits, fCacheMisses,
+		    fCached, fCachedBytes);
+		IOLog("HakiosMali: BO cache %u hits, %u misses, %u kept, %llu bytes\n", fCacheHits, fCacheMisses,
+		    fCached, fCachedBytes);
+	}
 	return kIOReturnSuccess;
 }
 
@@ -433,7 +544,7 @@ HakiosMaliUserClient::clientClose(void)
 	IOLockLock(gMaliLock);
 	for (uint32_t i = 0; fBuffers != NULL && i < MALI_BUFFERS; i++) {
 		if (fBuffers[i].memory != NULL) {
-			freeBuffer(&fBuffers[i]);
+			freeBuffer(&fBuffers[i], false);
 		}
 	}
 	IOLockUnlock(gMaliLock);
@@ -630,7 +741,7 @@ HakiosMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 	case kDrmGemClose:
 		b = buffer(r.close.handle);
 		if (b != NULL) {
-			freeBuffer(b);
+			freeBuffer(b, true);
 		} else {
 			ret = kIOReturnNotFound;
 		}

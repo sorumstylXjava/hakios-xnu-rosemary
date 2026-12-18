@@ -55,7 +55,7 @@ BATTERY	arg	battery	Audio and battery	kl	hakios.adsp.c,hakios.battery.c,loader.c
 BATTMGR	arg	battmgr	Audio and battery	k	hakios.adsp.c	every property once, for the log (which number is which on this phone's firmware)
 BT	arg	bt	User space	k	hakios.bt.c	
 BT_AGAIN	arg	bt_again	User space	k	hakios.bt.c	the second look this many seconds later (0: no second look; 30)
-BUTTONS	arg	buttons	Touch and buttons	k	hakios.buttons.c,hakios.mtk_keys.c	
+BUTTONS	arg	buttons	Touch and buttons	k	hakios.buttons.c,hakios.mt6833_keys.c,hakios.mtk6785_keys.c,hakios.mtk_keys.c	
 BUTTONS_STEPS	arg	buttons_steps	Touch and buttons	k	hakios.buttons.c	
 CA_VBL	arg	ca_vbl	User space	u	inject.c	CoreAnimation's frame clock from the display driver's refresh notifications
 CAENV	arg	caenv	User space	u	inject.c	
@@ -71,8 +71,12 @@ CAM_SENSOR	arg	cam_sensor	Cameras	k	hakios.camera.c
 CAM_SETTLE	arg	cam_settle	Cameras	k	hakios.camera.c	
 CAM_SHUTTER	arg	cam_shutter	Cameras	k	hakios.camera.c	
 CAM_VBLANK	arg	cam_vblank	Cameras	k	hakios.camera.c	
+CARRIER_APN	arg	carrier_apn	Cellular	k	hakios.mt6833_ccci.c	Default carrier APN (e.g. jionet, airtelgprs.com, vi.net)
 CC_FADE	arg	cc_fade	User space	u	inject_sb.c	
-CONNSYS_STEP	arg	connsys_step	Wi-Fi	k	hakios.mtk_connsys.c	
+CELLULAR	arg	cellular	Cellular	k	hakios.mt6833_ccci.c	Enable MT6833 CCCI modem subsystem (default 1 on light)
+CONNSYS_EMI_PA	hex	connsys_emi_pa	Wi-Fi	k	hakios.mtk6785_connsys.c	
+CONNSYS_STEP	arg	connsys_step	Wi-Fi	k	hakios.mt6833_connsys.c,hakios.mtk_connsys.c	Run CONNSYS bring-up up to step N (1: read, 2: PMIC, 3: supplies, 4: power, 5: WMT)
+CONSYS_FW_PA	hex	consys_fw_pa	Wi-Fi	k	hakios.mtk6785_connsys.c	
 CPULOAD	arg	cpuload	CPU, memory and boot	k	hakios.cpufreq.c	every MS milliseconds, how busy each of our cores was meanwhile, in percent, to the loader's log (tools/frames.py shows it per gesture)
 CPUMASK	arg	cpumask	Loader	l	loader.c	
 DDR	arg	ddr	CPU, memory and boot	k	hakios.cpufreq.c	the memory's bus clock managers ("BCM") in the command database the boot loader left, with what is needed to vote for bandwidth on them -- only read
@@ -141,12 +145,13 @@ GPU_EXACT	arg	gpu_exact	GPU and display	k	hakios.adreno.c
 GPU_KEEP	arg	gpu_keep	GPU and display	k	hakios.gpu.cpp	
 GPU_LOG	arg	gpu_log	GPU and display	k	hakios.adreno.c	
 HAPTIC_EFFECT	arg	haptic_effect	Haptics and torch	k	hakios.haptic.c	
-KEYLOG	arg	keylog	Touch and buttons	k	hakios.mtk_keys.c	a line for every change, to check the wiring against
+KEYLOG	arg	keylog	Touch and buttons	k	hakios.mt6833_keys.c,hakios.mtk6785_keys.c,hakios.mtk_keys.c	a line for every change, to check the wiring against
 MACHINE_NAME	arg	machine_name	CPU, memory and boot	k	GenericARMPE.cpp	
-MALI	arg	mali	GPU and display	k	hakios.mali.c	every address below belongs to this phone (the other phone's GPU is an Adreno, bsd/dev/hakios.adreno.c)
-MALI_FASTMAP	arg	mali_fastmap	GPU and display	k	hakios.mali.c	
-MALI_MHZ	arg	mali_mhz	Touch and buttons	k	hakios.mtk_keys.c	
-MALI_TRACE	arg	mali_trace	GPU and display	k	hakios.mali.c	a line for every job, "tl: j SEQ f|v q QUEUED b BEGAN e ENDED" in us of mach_absolute_time, beside touch_lat's lines of the display's and the Metal
+MALI	arg	mali	GPU and display	k	hakios.mali.c,hakios.mt6833_mali.c,hakios.mtk6785_mali.c	every address below belongs to this phone (the other phone's GPU is an Adreno, bsd/dev/hakios.adreno.c)
+MALI_FASTMAP	arg	mali_fastmap	GPU and display	k	hakios.mali.c,hakios.mtk6785_mali.c	
+MALI_MHZ	arg	mali_mhz	GPU and display	k	hakios.mtk6785_mali.c,hakios.mtk_keys.c	the most the GPU may run at (an entry of mtk_gpufreq_core.h's table); 0: the crystal
+MALI_TRACE	arg	mali_trace	GPU and display	k	hakios.mali.c,hakios.mtk6785_mali.c	a line for every job, "tl: j SEQ f|v q QUEUED b BEGAN e ENDED" in us of mach_absolute_time, beside touch_lat's lines of the display's and the Metal
+MALI_VOLT	arg	mali_volt	GPU and display	k	hakios.mtk6785_mali.c	allow VGPU to be raised to this voltage, and no further
 MEMBENCH	arg	membench	CPU, memory and boot	k	hakios.cpufreq.c	
 METAL	arg	metal	GPU and display	ku	HakiosMetal.m,MiniIOMobileFramebuffer.cpp	only the program metal_test (userland/src/metal_test.m): the safe level, for seeing what Metal does with the device
 MIC_ADC	arg	mic_adc	Audio and battery	k	hakios.mic.c	
@@ -194,7 +199,15 @@ MODEM_SIM_SWITCH_OFF	arg	modem_sim_switch_off	Cellular	k	hakios.mpss.c
 MODEM_STEP	arg	modem_step	Cellular	k	hakios.mpss.c	the steps once the root is there, then back to the loader if modem_return=1 says so
 MODEM_WAIT	arg	modem_wait	Cellular	k	hakios.mpss.c	
 MODEM_WDA_OFF	arg	modem_wda_off	Cellular	k	hakios.mpss.c	
+MTK_BATTERY_PROBE	arg	mtk_battery_probe	Chip, thermal and PMIC	k	hakios.mtk6785_pmic.c	
+MTK_CHARGER_PROBE	arg	mtk_charger_probe	Touch and buttons	k	hakios.mtk6785_touch.c	
+MTK_CONNSYS_AP_CYCLE	arg	mtk_connsys_ap_cycle	Wi-Fi	k	hakios.mtk6785_connsys.c	Test only the power switch, with reset, isolation and bus protection held (off by default)
+MTK_CONNSYS_PROBE	arg	mtk_connsys_probe	Wi-Fi	k	hakios.mtk6785_connsys.c	Read SPM power and bus protection requests and acknowledgements without writing
 MTK_CPUFREQ	arg	mtk_cpufreq	Touch and buttons	k	hakios.mtk_keys.c	
+MTK_EMI	arg	mtk_emi	Wi-Fi	k	hakios.mtk6785_emi.c	take the CONNSYS EMI window (4 MiB at 0xff000000) for XNU: zero it, point the AP's EMI remap at it and lock MPU region 27 through TF-A. The loader no
+MTK_WIFI_POWER	arg	mtk_wifi_power	Wi-Fi	k	hakios.mtk6785_connsys.c	Vendor-order CONNSYS power-on to the IP_VER read, then vendor power-off and restore (stage B)
+MTK_WIFI_ROMPATCH	arg	mtk_wifi_rompatch	Wi-Fi	k	hakios.mtk6785_connsys.c	The same with the three CONNSYS ROM patches (payload firmware_mcu/bt/wifi, table at consys_fw_pa=) copied from XNU before the MCU reset is released
+MTK_WIFI_WMT	arg	mtk_wifi_wmt	Wi-Fi	k	hakios.mtk6785_connsys.c	Stage C plus, while the MCU is idle: BTIF/STP-MAND PDA download of firmware_mcupatch, WMT reset, SET_CHIP_ID 0x6785, QUERY_A_DIE (stage D)
 PMIC_LIST	arg	pmic_list	Chip, thermal and PMIC	k	hakios.pmic.c	only the clock, not the inventory of every block
 PRIVS	arg	privs	Security stand-ins	k	kern_minimac.c	
 RD	arg	rd	CPU, memory and boot	kl	(patch),loader.c	
@@ -247,13 +260,15 @@ THERMAL_TM1	arg	thermal_tm1	Chip, thermal and PMIC	k	hakios.thermal.c
 TORCH	arg	torch	Haptics and torch	kl	hakios.torch.c,loader.c	a look, reading only: the arbiter's channel for the module and who may write through it, the module's type, its registers, the PMIC's temperature
 TORCH_MAX_S	arg	torch_max_s	Haptics and torch	k	hakios.torch.c	
 TORCH_SECS	arg	torch_secs	Haptics and torch	k	hakios.torch.c	
-TOUCH_FLIP	arg	touch_flip	Touch and buttons	k	hakios.goodix.c	
-TOUCH_LAT	arg	touch_lat	GPU and display	ku	MiniIOMobileFramebuffer.cpp,eagl.c,hakios.goodix.c,hakios.gpu.cpp,hakios.input.c,inject.c,inject_sb.c	a line for every wait of a program's for the GPU that took a millisecond or more ("tl: f KIND US at US"), for telling apart what holds a frame up
-TOUCH_POLL_US	arg	touch_poll_us	Touch and buttons	k	hakios.goodix.c,hakios.tcm.c	
+TOUCH_FLIP	arg	touch_flip	Touch and buttons	k	hakios.goodix.c,hakios.mt6833_touch.c	
+TOUCH_LAT	arg	touch_lat	GPU and display	ku	MiniIOMobileFramebuffer.cpp,eagl.c,hakios.goodix.c,hakios.gpu.cpp,hakios.input.c,hakios.mtk6785_touch.c,inject.c,inject_sb.c	a line for every wait of a program's for the GPU that took a millisecond or more ("tl: f KIND US at US"), for telling apart what holds a frame up
+TOUCH_POLL_US	arg	touch_poll_us	Touch and buttons	k	hakios.goodix.c,hakios.mt6833_touch.c,hakios.mtk6785_touch.c,hakios.tcm.c	
 TOUCH_RATE	arg	touch_rate	Touch and buttons	k	hakios.goodix.c	the chip reports twice as often (Xiaomi's game mode; 240 otherwise)
 TOUCH_SPI_HZ	arg	touch_spi_hz	Touch and buttons	k	hakios.goodix.c	the bus at N Hz (Android's device tree gives the chip 5 MHz)
+TOUCH_TEST	arg	touch_test	Touch and buttons	k	hakios.mt6833_touch.c	
 UFS_BENCH	arg	ufs_bench	Storage and APFS	k	hakios.ufs.c	what one request through the loader costs, by size
 UFS_CHECK	arg	ufs_check	Storage and APFS	k	hakios.ufs.c	
+UFS_LUN	arg	ufs_lun	Storage and APFS	k	hakios.mtk6785_ufs.c	
 UFS_NATIVE	arg	ufs_native	Storage and APFS	kl	hakios.ufs.c,loader.c	through this kernel's own driver instead, its own transfer list in the controller for the run, if all is as expected; 2: only look; 3: a dry run --
 UFS_NATIVE_BENCH	arg	ufs_native_bench	Storage and APFS	k	hakios.ufs.c	
 UFS_NATIVE_BUFFER	hex	ufs_native_buffer	Storage and APFS	k	hakios.ufshc.c	
@@ -262,7 +277,9 @@ UFS_NATIVE_HANG	arg	ufs_native_hang	Storage and APFS	k	hakios.ufshc.c
 UFS_NATIVE_LEAVE	arg	ufs_native_leave	Storage and APFS	k	hakios.ufshc.c	
 UFS_NATIVE_SLOTS	arg	ufs_native_slots	Storage and APFS	k	hakios.ufshc.c	
 UFS_NATIVE_SPIN	arg	ufs_native_spin	Storage and APFS	k	hakios.ufshc.c	
+UFS_PART	arg	ufs_part	Storage and APFS	k	hakios.mtk6785_ufs.c	
 UFS_PROBE	arg	ufs_probe	Loader	l	loader.c	
+UFS_ROOT	arg	ufs_root	CPU, memory and boot	k	(patch)	
 USTACKS	arg	ustacks	Debugging	k	user_exception_trace.c	
 USTACKS_AT	arg	ustacks_at	Debugging	k	user_exception_trace.c	
 USTACKS_COUNT	arg	ustacks_count	Debugging	k	user_exception_trace.c	

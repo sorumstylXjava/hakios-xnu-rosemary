@@ -545,7 +545,7 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_stop_poll_init);
 static thread_call_t hv_wdt_call;
 static uint32_t hv_wdt_enabled;
 
-#define MEMORY_REPORT_BEATS     6               /* a line about memory every so many heartbeats */
+#define MEMORY_REPORT_BEATS     1               /* a line about memory every so many heartbeats */
 
 extern unsigned int memorystatus_available_pages, memorystatus_available_pages_critical,
     memorystatus_available_pages_critical_base;

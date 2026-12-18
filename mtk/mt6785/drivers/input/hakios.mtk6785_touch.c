@@ -6,53 +6,56 @@
  * Android's device tree says where it is (mediatek/mt6785.dts, rosemary's cust.dtsi and
  * touchscreen.dtsi):
  *   touch@0               focaltech,fts at 0x38 on i2c0 (0x11007000, DMA 0x11000080), clock-div 5
- *   focaltech,irq-gpio    GPIO1, low while a report waits (the vendor driver asks for a falling edge)
+ *   focaltech,irq-gpio    GPIO1, active low (vendor uses falling-edge EINT; we sample the level)
  *   focaltech,reset-gpio  GPIO2, low to hold the chip in reset
  *   vtouch-supply         MT6360 LDO2 ("VTP", 2.8 V) on i2c5 (0x11016000) at 0x64 -- the LDO
  *                         bank's own address, not the PMIC's 0x34; its registers carry a CRC8
  *   focaltech,display-coords 0 0 1079 2399, focaltech,max-touch-number 10
  *
  * The chip keeps its firmware in its own flash: unlike the MT6768's TD4160 there is nothing for
- * the loader to load. After a reset it reports on its own, one 62-byte record per interrupt.
+ * the loader to load. After a reset it reports on its own, a 63-byte frame per interrupt.
  *
  * There is no clock, pin or i2c framework in this kernel, so the driver reaches the registers
  * itself:
  *   clocks  i2c_sel in topckgen from clk26m (the mux's parent 0); its gate bit 7 is active low,
  *           so the clock is let through by writing the bit to the CLR register. The three infra
  *           gates: I2C0 bit 11 in infra0, AP_DMA bit 18 in infra1, I2C5 bit 18 in infra2. Each is
- *           enabled by writing its bit to the SET register (clk-gate.c: mtk_cg_enable).
+ *           enabled by writing its bit to CLR (clk-gate.c: mtk_clk_gate_ops_setclr).
  *   pins    GPIO51/52 and 28/29 at function 1 (SCL0/SDA0, SCL5/SDA5), GPIO1 input with a pull-up,
  *           GPIO2 output. On the MT6785 the mode register is written through the "race free"
  *           MWR register at +0xc of each eight-pin group, with bit 3 set as the write enable
  *           (pinctrl-mtk-common-v2.c: mtk_hw_set_mode_race_free, race_free_access = true).
  *   i2c     the controller in FIFO mode for eight bytes or fewer, and its AP-DMA for the report
  *           read; no interrupts, the status register is polled. "ver 2" register offsets.
- *   chip    a report is register 0x01 read as 62 bytes; the chip id is 0x54 0x52 in 0xA3/0x9F
+ *   chip    a report is register 0x00 read as 63 bytes; the chip id is 0x54 0x52 in 0xA3/0x9F
  *
  * Register layouts: the MTK 4.14 i2c driver (drivers/i2c/busses/i2c-mtk.c, i2c-mtk.h -- ver 2
- * offsets), the MT6360 LDO bank's protocol (drivers/misc/mediatek/pmic/mt6360/mt6360_ldo_i2c.c,
- * crc8_populate_msb(table, 0x7)), the chip's report (drivers/input/touchscreen/mediatek/
- * fts_core.c), and the pins (drivers/pinctrl/mediatek/pinctrl-mt6785.c). AGENTS.md §7.4 has the
+ * offsets), the MT6360 LDO bank's protocol (drivers/misc/mediatek/pmic/mt6360/ldo/mt6360_ldo_i2c.c,
+ * crc8_populate_msb(table, 0x7)), the chip's report (drivers/input/touchscreen/FT3518/
+ * focaltech_core.c), and the pins (drivers/pinctrl/mediatek/pinctrl-mt6785.c). AGENTS.md §7.4 has the
  * table with the sources.
  *
- * The picture is the iPhone X's 375 x 812 points at two pixels a point, 750 x 1624, centred on
- * the 1080 x 2400 panel (MiniIOMobileFramebuffer.cpp, fbfit=3), so a finger is placed inside that
- * band: outside it counts as its edge.
+ * Pin direction, clock setup and protocol helpers are in hakios.mtk6785_touch_hw.c; report parsing
+ * and full-panel coordinate mapping are in hakios.mtk6785_touch_frame.c.
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
-#include <sys/hakios.input.h>
 #include <sys/systm.h>
 #include <vm/pmap.h>
 #include <vm/vm_kern.h>
 #include <machine/machine_routines.h>
 #include <arm/caches_internal.h>
+#include <stdarg.h>
+
+#include "hakios.mtk6785.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
+extern void loader_log_line(const char *line);
 
 #define GPIO_PHYS       0x10005000
 #define IOCFG_LT_PHYS   0x11f20000
@@ -66,6 +69,11 @@ extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
 static vm_offset_t gpio, iocfg_lt, topckgen, infracfg;
 static vm_offset_t dma_buf;             /* the one contiguous buffer the AP-DMA reads and writes */
 static addr64_t dma_pa;
+static uint64_t i2c_xfer_timeout;
+
+#define DMA_BUF_SIZE         256u
+/* Software bound: a 63-byte report takes ~1.5 ms on the wire; the controller allows SCL stretch. */
+#define I2C_XFER_TIMEOUT_US  8000u
 
 static inline uint32_t
 rd(vm_offset_t base, uint32_t at)
@@ -79,12 +87,26 @@ wr(vm_offset_t base, uint32_t at, uint32_t value)
 	*(volatile uint32_t *)(base + at) = value;
 }
 
-/*
- * The i2c controller's registers are 16 bits wide (i2c-mtk.c writes them with writew and
- * reads them with readw); only the AP-DMA beside it takes 32-bit accesses. A 32-bit write to
- * CONTROL loses DMAACK_EN and ASYNC_MODE -- measured: a written 0x33e reads back 0x3e, and a
- * DMA transfer then never completes.
- */
+static inline void
+io_sync(void)
+{
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static uint32_t
+mmio_read(void *base, uint32_t at)
+{
+	return rd((vm_offset_t)base, at);
+}
+
+static void
+mmio_write(void *base, uint32_t at, uint32_t value)
+{
+	wr((vm_offset_t)base, at, value);
+	io_sync();
+}
+
+/* i2c-mtk.c uses 16-bit controller regs, byte FIFO data and 32-bit AP-DMA regs. */
 static inline uint16_t
 rd16(vm_offset_t base, uint32_t at)
 {
@@ -120,29 +142,19 @@ wr16(vm_offset_t base, uint32_t at, uint16_t value)
 #define I2C_HW_TIMEOUT      0x4c
 #define I2C_SOFTRESET       0x50
 
+#define I2C_TRANSAC_START        1u
+#define I2C_INTR_ALL            0x1ffu  /* i2c-mtk.h I2C_INTR_ALL, write-one-to-clear */
+#define I2C_FIFO_CLEAR          1u
+#define I2C_MCU_INTR_EN         1u
 #define I2C_CONTROL_RS          (1u << 1)
 #define I2C_CONTROL_DMA_EN      (1u << 2)
-#define I2C_CONTROL_CLK_EXT_EN  (1u << 3)
 #define I2C_CONTROL_DIR_CHANGE  (1u << 4)
-#define I2C_CONTROL_ACKERR_DET_EN (1u << 5)
 #define I2C_CONTROL_DMAACK_EN   (1u << 8)
 #define I2C_CONTROL_ASYNC_MODE  (1u << 9)
-
-#define I2C_TRANSAC_COMP    (1u << 0)
-#define I2C_ACKERR          (1u << 1)
-#define I2C_HS_NACKERR      (1u << 2)
-#define I2C_ARB_LOST        (1u << 3)
-#define I2C_TIMEOUT         (1u << 5)
-#define I2C_BUS_ERR         (1u << 8)
-#define I2C_INTR_ALL        (I2C_TRANSAC_COMP | I2C_ACKERR | I2C_HS_NACKERR | \
-			    I2C_ARB_LOST | I2C_TIMEOUT | I2C_BUS_ERR | (1u << 4) | \
-			    (1u << 6) | (1u << 7))
-#define I2C_INTR_ERRORS     (I2C_ACKERR | I2C_HS_NACKERR | I2C_ARB_LOST | I2C_TIMEOUT | I2C_BUS_ERR)
 
 /* the AP-DMA beside the controller (i2c-mtk.h, DMA_REGS_OFFSET) */
 #define DMA_INT_FLAG        0x00
 #define DMA_EN              0x08
-#define DMA_RST             0x0c
 #define DMA_CON             0x18
 #define DMA_TX_MEM_ADDR     0x1c
 #define DMA_RX_MEM_ADDR     0x20
@@ -151,82 +163,97 @@ wr16(vm_offset_t base, uint32_t at, uint16_t value)
 #define DMA_TX_MEM_ADDR2    0x54
 #define DMA_RX_MEM_ADDR2    0x58
 
-/*
- * The bus's timing, from i2c-mtk.c's mtk_i2c_calculate_speed() for the 5.2 MHz the mux gives
- * (26 MHz / clock-div 5) and 400 kHz: TIMING 0x0006 with I2C_TIMEOUT_EN set, LTIMING 0x0008,
- * HW_TIMEOUT 0x484 (2 ms of SCL low), CLOCK_DIV 0x0404 (divider 5 in both halves). The start
- * condition and delay are the ones the driver writes for any speed at or below 400 kHz:
- * EXT_CONF 0x1801 (the SoC's ext_time_config) and DELAY_LEN 0x0a.
- */
-#define I2C_TIMING_400K     0x0007
-#define I2C_LTIMING_400K    0x0008
-#define I2C_HW_TIMEOUT_400K 0x0484
-#define I2C_CLOCK_DIV_5     0x0404
-#define I2C_EXT_CONF_6785   0x1801
-#define I2C_DELAY_LEN_5SCL  0x000a
-
-/* ---- the clocks (clk-mt6785.c, clk-gate.c, clk-mux.c) ---- */
-
-#define TOP_CK_CFG_0        0x020
-#define TOP_CK_CFG_0_SET    0x024
-#define TOP_CK_CFG_0_CLR    0x028
-#define TOP_CK_CFG_9        0x0b0
-#define TOP_CK_CFG_9_SET    0x0b4
-#define TOP_CK_CFG_9_CLR    0x0b8
-#define TOP_CK_CFG_UPDATE   0x008
-#define AXI_SEL_FIELD       0x3u
-#define AXI_SEL_GATE        (1u << 7)   /* 1 = gated off; enable writes it to CLR */
-#define AXI_SEL_UPDATE      (1u << 0)
-#define I2C_SEL_FIELD       0x3u
-#define I2C_SEL_GATE        (1u << 7)   /* 1 = gated off; enable writes it to CLR */
-#define I2C_SEL_UPDATE      (1u << 5)
-
-/*
- * clk-gate.c: mtk_clk_gate_ops_setclr's enable is mtk_cg_clr_bit(), which writes the bit to
- * the CLR register; is_enabled is mtk_cg_bit_is_cleared(), so a STA bit of 0 means the clock
- * is on. Writing the SET register gates the clock off -- measured: INFRA1_STA stayed 0x40000
- * (bit 18 set) and the AP-DMA ignored every write.
- */
-#define INFRA0_CG_CLR       0x084
-#define INFRA1_CG_CLR       0x08c
-#define INFRA2_CG_CLR       0x0a8
-#define INFRA0_CG_STA       0x090
-#define INFRA1_CG_STA       0x094
-#define INFRA2_CG_STA       0x0ac
-#define INFRA_I2C0_CG       (1u << 11)
-#define INFRA_AP_DMA_CG     (1u << 18)
-#define INFRA_I2C5_CG       (1u << 18)
+#define I2C_CLOCK_DIV_5     0x0404  /* mt6785.dts clock-div: (5-1) in both fields */
+#define I2C_DELAY_LEN_5SCL  0x000a  /* i2c-mtk.c mt_i2c_do_transfer() */
 
 struct mtk_i2c {
 	vm_offset_t regs, dma;
-	bool push_pull;
+	const struct mtk6785_i2c_timing *timing;
+	unsigned id, failures;
+	bool ready;
 };
 
-static struct mtk_i2c i2c0 = { 0, 0, false };   /* the touch screen: open drain (cust.dtsi) */
-static struct mtk_i2c i2c5 = { 0, 0, true };    /* the MT6360's LDO bank: push-pull (cust.dtsi) */
+static struct mtk_i2c i2c0 = { .id = 0 };
+static struct mtk_i2c i2c5 = { .id = 5 };
 
 static void
+i2c_delay(unsigned us)
+{
+	delay(us);
+}
+
+/* mt_i2c_init_hw(): soft reset the controller and warm reset this bus's DMA channel only. */
+static bool
 i2c_init(struct mtk_i2c *bus)
 {
+	const struct mtk6785_i2c_timing *t = bus->timing;
+	const struct mtk6785_touch_mmio dma = { (void *)bus->dma, mmio_read, mmio_write };
+
+	bus->ready = false;
 	wr16(bus->regs, I2C_INTR_MASK, 0);
 	wr16(bus->regs, I2C_INTR_STAT, I2C_INTR_ALL);
 	wr16(bus->regs, I2C_SOFTRESET, 1);
-	wr16(bus->regs, I2C_IO_CONFIG, bus->push_pull ? 0x0 : 0x3);
-	wr16(bus->regs, I2C_TIMING, I2C_TIMING_400K);
-	wr16(bus->regs, I2C_LTIMING, I2C_LTIMING_400K);
-	wr16(bus->regs, I2C_HS, 0);
+	io_sync();
+	wr16(bus->regs, I2C_INTR_MASK, 0);
+	wr16(bus->regs, I2C_INTR_STAT, I2C_INTR_ALL);
+	wr16(bus->regs, I2C_FIFO_ADDR_CLR, I2C_FIFO_CLEAR);
+	wr16(bus->regs, I2C_IO_CONFIG, t->io);
+	wr16(bus->regs, I2C_TIMING, t->timing);
+	wr16(bus->regs, I2C_LTIMING, t->ltiming);
+	wr16(bus->regs, I2C_HS, t->hs);
 	wr16(bus->regs, I2C_CLOCK_DIV, I2C_CLOCK_DIV_5);
-	wr16(bus->regs, I2C_HW_TIMEOUT, I2C_HW_TIMEOUT_400K);
-	wr16(bus->regs, I2C_EXT_CONF, I2C_EXT_CONF_6785);
+	wr16(bus->regs, I2C_HW_TIMEOUT, t->hw_timeout);
+	wr16(bus->regs, I2C_EXT_CONF, t->ext);
 	wr16(bus->regs, I2C_DELAY_LEN, I2C_DELAY_LEN_5SCL);
-	wr(bus->dma, DMA_RST, 1);               /* warm reset; EN must fall back to 0 */
-	delay(5);
-	wr(bus->dma, DMA_RST, 0);               /* release it: the bit is a level on this block */
-	delay(1);
-	if (rd(bus->dma, DMA_EN) != 0) {
-		printf("mtk6785touch: the i2c dma at %#lx does not reset\n", (unsigned long)bus->dma);
+	io_sync();
+	if (!mtk6785_i2c_dma_reset(&dma, i2c_delay) ||
+	    (rd16(bus->regs, I2C_START) & I2C_TRANSAC_START)) {
+		printf("mtk6785touch: i2c%u failed to reset (start %#x, DMA_EN %#x); transport stopped\n",
+		    bus->id, rd16(bus->regs, I2C_START), rd(bus->dma, DMA_EN));
+		return false;
 	}
-	__asm__ volatile("dsb sy");
+	bus->ready = true;
+	return true;
+}
+
+static uint16_t
+i2c_status(void *arg)
+{
+	const struct mtk_i2c *bus = arg;
+
+	return rd16(bus->regs, I2C_INTR_STAT);
+}
+
+static bool
+i2c_dma_busy(void *arg)
+{
+	const struct mtk_i2c *bus = arg;
+
+	return rd(bus->dma, DMA_EN) != 0;
+}
+
+static uint64_t
+i2c_ticks(__unused void *arg)
+{
+	return mach_absolute_time();
+}
+
+static void
+i2c_pause(__unused void *arg)
+{
+	delay(5);
+}
+
+static bool
+i2c_failed(struct mtk_i2c *bus, uint8_t addr, const char *reason, uint16_t status)
+{
+	if (bus->failures++ < 4) {
+		printf("mtk6785touch: i2c%u addr %#x %s: status %#x, start %#x, DMA_EN %#x, DMA flag %#x\n",
+		    bus->id, addr, reason, status, rd16(bus->regs, I2C_START), rd(bus->dma, DMA_EN),
+		    rd(bus->dma, DMA_INT_FLAG));
+	}
+	i2c_init(bus);
+	return false; /* a reset does not make this transfer valid */
 }
 
 /*
@@ -240,10 +267,21 @@ i2c_xfer(struct mtk_i2c *bus, uint8_t addr, const uint8_t *write, uint32_t wlen,
 {
 	bool dma = wlen > 8 || rlen > 8;
 	bool wrrd = wlen != 0 && rlen != 0;
-	uint32_t control = I2C_CONTROL_ACKERR_DET_EN | I2C_CONTROL_CLK_EXT_EN;
-	uint32_t status = 0;
+	uint16_t status, control;
+	const struct mtk6785_i2c_poll poll = {
+		.context = bus, .status = i2c_status, .dma_busy = dma ? i2c_dma_busy : NULL,
+		.ticks = i2c_ticks, .pause = i2c_pause, .timeout = i2c_xfer_timeout,
+	};
 	static bool dma_setup_shown = false;
 
+	if (!bus->ready || (wlen == 0 && rlen == 0) || wlen > DMA_BUF_SIZE || rlen > DMA_BUF_SIZE ||
+	    (wlen != 0 && write == NULL) || (rlen != 0 && read == NULL)) {
+		return false;
+	}
+	if ((rd16(bus->regs, I2C_START) & I2C_TRANSAC_START) || (dma && i2c_dma_busy(bus))) {
+		return i2c_failed(bus, addr, "still busy", i2c_status(bus));
+	}
+	control = bus->timing->control;
 	if (wrrd) {
 		control |= I2C_CONTROL_DIR_CHANGE | I2C_CONTROL_RS;
 	}
@@ -253,7 +291,7 @@ i2c_xfer(struct mtk_i2c *bus, uint8_t addr, const uint8_t *write, uint32_t wlen,
 
 	wr16(bus->regs, I2C_SLAVE_ADDR, ((uint32_t)addr << 1) | (wlen == 0 ? 1u : 0u));
 	wr16(bus->regs, I2C_INTR_STAT, I2C_INTR_ALL);
-	wr16(bus->regs, I2C_FIFO_ADDR_CLR, 1);
+	wr16(bus->regs, I2C_FIFO_ADDR_CLR, I2C_FIFO_CLEAR);
 	wr16(bus->regs, I2C_CONTROL, control);
 	/* A plain read puts its length in TRANSFER_LEN; a WrRd keeps the read in the AUX one. */
 	wr16(bus->regs, I2C_TRANSFER_LEN, wlen != 0 ? wlen : rlen);
@@ -276,6 +314,7 @@ i2c_xfer(struct mtk_i2c *bus, uint8_t addr, const uint8_t *write, uint32_t wlen,
 		wr(bus->dma, DMA_RX_MEM_ADDR2, (uint32_t)(dma_pa >> 32));
 		wr(bus->dma, DMA_TX_LEN, wlen);
 		wr(bus->dma, DMA_RX_LEN, rlen);
+		io_sync();
 		wr(bus->dma, DMA_EN, 1);
 		if (!dma_setup_shown) {
 			dma_setup_shown = true;
@@ -289,30 +328,17 @@ i2c_xfer(struct mtk_i2c *bus, uint8_t addr, const uint8_t *write, uint32_t wlen,
 			*(volatile uint8_t *)(bus->regs + I2C_DATA) = write[i];
 		}
 	}
-	wr16(bus->regs, I2C_MCU_INTR, 1);
-	__asm__ volatile("dsb sy");
-	wr16(bus->regs, I2C_START, 1);
+	wr16(bus->regs, I2C_MCU_INTR, I2C_MCU_INTR_EN);
+	io_sync();
+	wr16(bus->regs, I2C_START, I2C_TRANSAC_START);
 
-	for (uint32_t spin = 0; spin < 1000000; spin++) {
-		status = rd16(bus->regs, I2C_INTR_STAT);
-		if ((status & I2C_INTR_ERRORS) != 0 || (status & I2C_TRANSAC_COMP) != 0) {
-			break;
-		}
+	enum mtk6785_i2c_result result = mtk6785_i2c_wait(&poll, &status);
+	if (result != MTK6785_I2C_DONE) {
+		return i2c_failed(bus, addr, result == MTK6785_I2C_EXPIRED ? "timed out" : "error", status);
 	}
-	if ((status & I2C_TRANSAC_COMP) == 0) {
-		printf("mtk6785touch: i2c %#x %s: status %#x (dma en %#x con %#x int %#x rst %#x ctl %#x axi %#x g1 %#x pa %#llx)\n",
-		    addr, (status & I2C_INTR_ERRORS) != 0 ? "error" : "timed out", status,
-		    rd(bus->dma, DMA_EN), rd(bus->dma, DMA_CON), rd(bus->dma, DMA_INT_FLAG),
-		    rd(bus->dma, DMA_RST), rd16(bus->regs, I2C_CONTROL),
-		    rd(topckgen, TOP_CK_CFG_0), rd(infracfg, INFRA1_CG_STA),
-		    (unsigned long long)dma_pa);
-		wr16(bus->regs, I2C_INTR_STAT, I2C_INTR_ALL);
-		i2c_init(bus);
-		return false;
-	}
-	wr16(bus->regs, I2C_INTR_STAT, I2C_INTR_ALL);
+	wr16(bus->regs, I2C_INTR_STAT, status);
 
-	if (read != NULL && rlen != 0) {
+	if (rlen != 0) {
 		if (dma) {
 			/* the lines are clean from the flush above: this only drops them */
 			flush_dcache64(dma_pa, rlen, TRUE);
@@ -328,10 +354,7 @@ i2c_xfer(struct mtk_i2c *bus, uint8_t addr, const uint8_t *write, uint32_t wlen,
 
 /* ---- the pins (pinctrl-mt6785.c, pinctrl-mtk-common-v2.c) ---- */
 
-#define GPIO_DIR_SET(pin)   (0x004 + ((pin) / 32) * 0x10)
-#define GPIO_DIR_CLR(pin)   (0x008 + ((pin) / 32) * 0x10)
-#define GPIO_DOUT_SET(pin)  (0x104 + ((pin) / 32) * 0x10)
-#define GPIO_DOUT_CLR(pin)  (0x108 + ((pin) / 32) * 0x10)
+#define GPIO_DIR(pin)       (0x000 + ((pin) / 32) * 0x10)
 #define GPIO_DIN(pin)       (0x200 + ((pin) / 32) * 0x10)
 #define GPIO_MODE_MWR(pin)  (0x300 + ((pin) / 8) * 0x10 + 0x0c)
 
@@ -347,23 +370,7 @@ static void
 pin_mode(unsigned pin, unsigned function)
 {
 	/* bit 3 of the four-bit field is the MWR's write enable */
-	wr(gpio, GPIO_MODE_MWR(pin), (0x8u | function) << ((pin % 8) * 4));
-	__asm__ volatile("dsb sy");
-}
-
-static void
-pin_output(unsigned pin, bool high)
-{
-	wr(gpio, GPIO_DIR_CLR(pin), 1u << (pin % 32));          /* 0 = output */
-	wr(gpio, high ? GPIO_DOUT_SET(pin) : GPIO_DOUT_CLR(pin), 1u << (pin % 32));
-	__asm__ volatile("dsb sy");
-}
-
-static void
-pin_input(unsigned pin)
-{
-	wr(gpio, GPIO_DIR_SET(pin), 1u << (pin % 32));          /* 1 = input */
-	__asm__ volatile("dsb sy");
+	mmio_write((void *)gpio, GPIO_MODE_MWR(pin), (0x8u | function) << ((pin % 8) * 4));
 }
 
 static bool
@@ -381,125 +388,124 @@ pin_pull_up(unsigned pin)
 
 	wr(iocfg_lt, at + 0x4, bit);                    /* PU set */
 	wr(iocfg_lt, 0x060 + (pin / 32) * 0x10 + 0x8, bit);     /* PD clear */
-	__asm__ volatile("dsb sy");
+	io_sync();
 }
 
 /* ---- the clocks (clk-mt6785.c, clk-gate.c, clk-mux.c) ---- */
 
-static void
+static bool
 clocks_on(void)
 {
-	uint32_t cfg = rd(topckgen, TOP_CK_CFG_9);
-	uint32_t axi = rd(topckgen, TOP_CK_CFG_0);
+	const struct mtk6785_touch_mmio top = { (void *)topckgen, mmio_read, mmio_write };
+	const struct mtk6785_touch_mmio infra = { (void *)infracfg, mmio_read, mmio_write };
+	struct mtk6785_touch_clocks state;
+	bool ok = mtk6785_touch_clocks_on(&top, &infra, &state);
 
-	wr(topckgen, TOP_CK_CFG_9_CLR, I2C_SEL_GATE);           /* gate bit is active low */
-	if ((cfg & I2C_SEL_FIELD) != 0) {
-		wr(topckgen, TOP_CK_CFG_9_CLR, I2C_SEL_FIELD);  /* parent 0: clk26m */
-		wr(topckgen, TOP_CK_CFG_9_SET, 0);
-		wr(topckgen, TOP_CK_CFG_UPDATE, I2C_SEL_UPDATE);
-	}
-	/*
-	 * The AP-DMA gate's parent is the axi_sel mux, not clk26m. The vendor's clock driver
-	 * marks that mux CLK_IS_CRITICAL and opens its gate during boot; LK leaves it gated here
-	 * and a gated AP-DMA ignores every write -- EN stays 0 and CON reads back 0x8 whatever
-	 * we write (measured). Open the gate, give the mux clk26m and commit via its update bit.
-	 */
-	wr(topckgen, TOP_CK_CFG_0_CLR, AXI_SEL_GATE);
-	if ((axi & AXI_SEL_FIELD) != 0) {
-		wr(topckgen, TOP_CK_CFG_0_CLR, AXI_SEL_FIELD);  /* parent 0: clk26m */
-		wr(topckgen, TOP_CK_CFG_0_SET, 0);
-	}
-	wr(topckgen, TOP_CK_CFG_UPDATE, AXI_SEL_UPDATE);
-	printf("mtk6785touch: clock gates before: infra0 %#x, infra1 %#x, infra2 %#x\n",
-	    rd(infracfg, INFRA0_CG_STA), rd(infracfg, INFRA1_CG_STA),
-	    rd(infracfg, INFRA2_CG_STA));
-	wr(infracfg, INFRA0_CG_CLR, INFRA_I2C0_CG);
-	wr(infracfg, INFRA1_CG_CLR, INFRA_AP_DMA_CG);
-	wr(infracfg, INFRA2_CG_CLR, INFRA_I2C5_CG);
-	__asm__ volatile("dsb sy");
-	printf("mtk6785touch: clock gates after: infra0 %#x, infra1 %#x, infra2 %#x\n",
-	    rd(infracfg, INFRA0_CG_STA), rd(infracfg, INFRA1_CG_STA),
-	    rd(infracfg, INFRA2_CG_STA));
+	printf("mtk6785touch: clocks %s: AXI %#x -> %#x, I2C %#x, gate status %#x/%#x/%#x\n",
+	    ok ? "ready" : "unavailable", state.axi_before, state.axi_after, state.i2c_after,
+	    state.cg[0], state.cg[1], state.cg[2]);
+	return ok;
 }
 
 /* ---- the MT6360's LDO bank at 0x64 on i2c5 (mt6360_ldo_i2c.c) ---- */
 
-#define LDO_ADDR            0x64
 #define LDO2_VSEL           0x15
 #define LDO2_ENABLE         0x11
 #define LDO2_ENABLE_BIT     (1u << 6)
 #define LDO2_2800MV         0x8a
 
-/* crc8_populate_msb(table, 0x7): polynomial 0x07, MSB first, initial value 0. */
-static uint8_t
-crc8(const uint8_t *data, uint32_t length)
-{
-	uint8_t crc = 0;
-
-	for (uint32_t i = 0; i < length; i++) {
-		crc ^= data[i];
-		for (unsigned bit = 0; bit < 8; bit++) {
-			crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1);
-		}
-	}
-	return crc;
-}
-
-/*
- * The bank's protocol: the register byte carries the length in bits 7:6, and a CRC8 over the
- * address byte, the register byte and the data follows. A read is that register byte written,
- * then the data and the CRC read back.
- */
 static bool
 ldo_read(uint8_t reg, uint8_t *value)
 {
-	uint8_t chunk[3], answer[2];
+	uint8_t answer[MT6360_LDO_READ_LEN];
 
-	chunk[0] = (LDO_ADDR << 1) | 1;         /* the read address, as it is on the wire */
-	chunk[1] = reg & 0x3f;                  /* one byte of data */
-	if (!i2c_xfer(&i2c5, LDO_ADDR, &chunk[1], 1, answer, 2)) {
+	if (!i2c_xfer(&i2c5, MT6360_LDO_ADDR, &reg, 1, answer, sizeof(answer))) {
 		return false;
 	}
-	chunk[2] = answer[0];
-	if (crc8(chunk, sizeof(chunk)) != answer[1]) {
+	if (!mtk6785_ldo_read_value(reg, answer, value)) {
 		printf("mtk6785touch: the ldo's register %#x: bad crc\n", reg);
 		return false;
 	}
-	*value = answer[0];
 	return true;
-}
-
-static bool
-ldo_write(uint8_t reg, uint8_t value)
-{
-	uint8_t chunk[4];
-
-	chunk[0] = LDO_ADDR << 1;               /* the write address, as it is on the wire */
-	chunk[1] = reg & 0x3f;
-	chunk[2] = value;
-	chunk[3] = crc8(chunk, 3);
-	return i2c_xfer(&i2c5, LDO_ADDR, &chunk[1], 3, NULL, 0);
 }
 
 static bool
 ldo_update(uint8_t reg, uint8_t mask, uint8_t value)
 {
-	uint8_t old = 0;
+	uint8_t old, msg[MT6360_LDO_WRITE_LEN], check;
 
 	if (!ldo_read(reg, &old)) {
 		return false;
 	}
-	old = (uint8_t)((old & ~mask) | (value & mask));
-	return ldo_write(reg, old);
+	uint8_t updated = (uint8_t)((old & ~mask) | (value & mask));
+	return updated == old || (mtk6785_ldo_write_msg(reg, updated, msg) &&
+	       i2c_xfer(&i2c5, MT6360_LDO_ADDR, msg, sizeof(msg), NULL, 0) &&
+	       ldo_read(reg, &check) && (check & mask) == (updated & mask));
+}
+
+/*
+ * MT6360 PMU at 0x34 is not the LDO bank. rosemary/cust.dtsi subpmic@34;
+ * mt6360_pmu_i2c.c's device check and mt6360_pmu{,_chg}.h's status fields. Only
+ * the register pointer is written (SMBus read byte data); no charger policy writes.
+ * The touch worker is the sole owner of I2C5, including both this and the LDO RMWs.
+ */
+#define PMU_ADDR        0x34
+#define PMU_DEV_INFO    0x00
+#define PMU_CHG_CTRL2   0x12
+#define PMU_CHG_STAT    0x4a
+#define PMU_CHG_STAT1   0xe0
+
+static bool
+pmu_read(uint8_t reg, uint8_t *value)
+{
+	return i2c_xfer(&i2c5, PMU_ADDR, &reg, 1, value, 1);
+}
+
+/* What the charger last said, for the battery's power source (no I2C outside the touch worker). */
+static int charger_external, charger_status;
+
+void
+hakios_mtk6785_charger_state(int *external, int *status)
+{
+	*external = charger_external;
+	*status = charger_status;
+}
+
+static void
+charger_probe(void)
+{
+	static const char *const states[] = { "ready", "progress", "done", "fault" };
+	uint8_t id, ctrl2, stat, stat1;
+
+	if (!pmu_read(PMU_DEV_INFO, &id)) {
+		printf("mt6360charger: status unknown (PMU did not answer)\n");
+		return;
+	}
+	if ((id & 0xf0) != 0x50) {
+		printf("mt6360charger: status unknown (unexpected DEV_INFO %#x)\n", id);
+		return;
+	}
+	if (!pmu_read(PMU_CHG_CTRL2, &ctrl2) || !pmu_read(PMU_CHG_STAT, &stat) ||
+	    !pmu_read(PMU_CHG_STAT1, &stat1)) {
+		printf("mt6360charger: status unknown (incomplete read)\n");
+		return;
+	}
+	printf("mt6360charger: rev %u, CHG_EN %u, CHG_STAT %s, PWR_RDY %u (raw %#x/%#x/%#x)\n",
+	    id & 0x0fu, ctrl2 & 1u, states[stat >> 6], stat1 >> 7, ctrl2, stat, stat1);
+	/* POWER_SUPPLY_STATUS_*: 1 charging, 2 discharging, 3 not charging, 4 full */
+	charger_external = stat1 >> 7;
+	charger_status = charger_external ? (stat >> 6 == 1 ? 1 : stat >> 6 == 2 ? 4 : 3) : 2;
 }
 
 /* ---- the chip (fts_core.c) ---- */
 
 #define FTS_ADDR            0x38
 #define FTS_REG_REPORT      0x00        /* focaltech_core.c fts_read_touchdata(): buf[0] = 0x00 */
-#define FTS_REPORT_LEN      63          /* 10 fingers x 6 bytes + 3, data->pnt_buf_size */
 #define FTS_REG_CHIP_ID     0xa3
 #define FTS_REG_CHIP_ID2    0x9f
+#define FTS_REG_POWER_MODE  0xa5        /* focaltech_common.h FTS_REG_POWER_MODE */
+#define FTS_REG_GESTURE_EN  0xd0        /* focaltech_common.h FTS_REG_GESTURE_EN */
+#define FTS_POWER_MODE_ACTIVE 0x00      /* 0x03 is the vendor's sleep value */
 #define FTS_CHIP_ID         0x5452
 
 static bool
@@ -509,145 +515,80 @@ fts_read_reg(uint8_t reg, uint8_t *value)
 }
 
 static bool
+fts_write_reg(uint8_t reg, uint8_t value)
+{
+	uint8_t command[2] = { reg, value };
+
+	return i2c_xfer(&i2c0, FTS_ADDR, command, 2, NULL, 0);
+}
+
+static bool
 fts_report(uint8_t *report)
 {
 	uint8_t command = FTS_REG_REPORT;
 
-	report[0] = command;
 	/*
 	 * focaltech_i2c.c's standard path passes a write message (the register, 0x00) and a read
 	 * message to i2c_transfer; i2c-mtk.c's mt_i2c_should_combine() turns that pair into a
 	 * WrRd. One transaction, 1 byte out and 63 bytes in through the AP-DMA.
 	 */
-	return i2c_xfer(&i2c0, FTS_ADDR, &command, 1, report + 1, FTS_REPORT_LEN);
-}
-
-/* ---- what a report holds ---- */
-
-#define FTS_MAX_FINGERS     10
-#define FTS_ONE_FINGER      6
-#define FTS_BASE            4           /* report[0] is the register; focaltech_core.h's FTS_TOUCH_X_H_POS is 3 */
-
-#define FTS_EVENT_DOWN      0
-#define FTS_EVENT_UP        1
-#define FTS_EVENT_CONTACT   2
-
-#define PANEL_W             1080
-#define PANEL_H             2400
-#define PICTURE_W           750         /* 375 x 812 points at two pixels a point */
-#define PICTURE_H           1624
-#define PICTURE_LEFT        ((PANEL_W - PICTURE_W) / 2)
-#define PICTURE_TOP         ((PANEL_H - PICTURE_H) / 2)
-
-static bool down[FTS_MAX_FINGERS];
-static uint32_t last_x[FTS_MAX_FINGERS], last_y[FTS_MAX_FINGERS];
-static uint32_t reports, touches;
-
-static uint32_t
-picture_x(uint32_t x)
-{
-	if (x <= PICTURE_LEFT) {
-		return 0;
-	}
-	x -= PICTURE_LEFT;
-	return x >= PICTURE_W ? 65535 : x * 65535 / (PICTURE_W - 1);
-}
-
-static uint32_t
-picture_y(uint32_t y)
-{
-	if (y <= PICTURE_TOP) {
-		return 0;
-	}
-	y -= PICTURE_TOP;
-	return y >= PICTURE_H ? 65535 : y * 65535 / (PICTURE_H - 1);
-}
-
-/*
- * One report turned into what /dev/hakios-touch wants. A finger's slot is six bytes: the event
- * in the top two bits of the first (whose low nibble is x's high bits), x's low byte, the id in
- * the top nibble of the third (whose low nibble is y's high bits), y's low byte, pressure and
- * area. The chip marks a finger lifted with its own event, but a finger that disappears from
- * the report has lifted too.
- */
-static void
-report(const uint8_t *buffer, uint32_t length)
-{
-	bool seen[FTS_MAX_FINGERS] = { false };
-	static uint32_t shown;
-
-	if (shown < 8) {
-		shown++;
-		printf("mtk6785touch: report: %02x %02x %02x %02x %02x %02x %02x %02x\n",
-		    buffer[0], buffer[1], buffer[2], buffer[3], buffer[4], buffer[5],
-		    buffer[6], buffer[7]);
-	}
-
-	for (unsigned i = 0; i < FTS_MAX_FINGERS; i++) {
-		uint32_t base = FTS_BASE + i * FTS_ONE_FINGER;
-		uint32_t event, id, x, y;
-
-		if (base + FTS_ONE_FINGER > length) {
-			break;
-		}
-		event = buffer[base] >> 6;
-		id = buffer[base + 2] >> 4;
-		if (id >= FTS_MAX_FINGERS) {
-			break;                  /* the unused slots the firmware fills with 0xf */
-		}
-		x = ((uint32_t)(buffer[base] & 0x0f) << 8) | buffer[base + 1];
-		y = ((uint32_t)(buffer[base + 2] & 0x0f) << 8) | buffer[base + 3];
-		if (x >= PANEL_W) {
-			x = PANEL_W - 1;
-		}
-		if (y >= PANEL_H) {
-			y = PANEL_H - 1;
-		}
-		seen[id] = true;
-		if (event == FTS_EVENT_DOWN || event == FTS_EVENT_CONTACT) {
-			last_x[id] = picture_x(x);
-			last_y[id] = picture_y(y);
-			hakios_touch_post(down[id] ? HAKIOS_TOUCH_MOVE : HAKIOS_TOUCH_DOWN, id,
-			    last_x[id], last_y[id]);
-			down[id] = true;
-			touches++;
-		} else if (event == FTS_EVENT_UP && down[id]) {
-			hakios_touch_post(HAKIOS_TOUCH_UP, id, last_x[id], last_y[id]);
-			down[id] = false;
-		}
-	}
-	for (unsigned id = 0; id < FTS_MAX_FINGERS; id++) {
-		if (down[id] && !seen[id]) {
-			hakios_touch_post(HAKIOS_TOUCH_UP, id, last_x[id], last_y[id]);
-			down[id] = false;
-		}
-	}
-	reports++;
+	return i2c_xfer(&i2c0, FTS_ADDR, &command, 1, report, MTK6785_FTS_REPORT_LEN);
 }
 
 /* ---- power, reset, and the thread that watches the line ---- */
 
 static bool
-touch_power_on(void)
+touch_power_on(const struct mtk6785_touch_mmio *pins)
 {
 	uint8_t high = 0, low = 0;
 
-	pin_output(PIN_RESET, false);           /* held in reset while its rail comes up */
-	if (!ldo_update(LDO2_VSEL, 0xff, LDO2_2800MV)) {
+	/* Load the reset latch before selecting GPIO output; never drive the IRQ line. */
+	mtk6785_touch_gpio_output(pins, PIN_RESET, false);
+	pin_mode(PIN_RESET, 0);
+	uint32_t dir = rd(gpio, GPIO_DIR(PIN_RESET)); /* IRQ and reset share DIR bank 0 */
+	if ((dir & ((1u << PIN_IRQ) | (1u << PIN_RESET))) != (1u << PIN_RESET)) {
+		printf("mtk6785touch: unexpected GPIO direction %#x\n", dir);
 		return false;
 	}
-	if (!ldo_update(LDO2_ENABLE, LDO2_ENABLE_BIT, LDO2_ENABLE_BIT)) {
+	/* fts_power_source_ctrl(): RESET low for 20 ms before enable, high 20 ms after. */
+	delay(20000);
+	if (!ldo_update(LDO2_VSEL, 0xff, LDO2_2800MV) ||
+	    !ldo_update(LDO2_ENABLE, LDO2_ENABLE_BIT, LDO2_ENABLE_BIT)) {
+		printf("mtk6785touch: unable to verify VTP LDO2; keeping RESET low\n");
 		return false;
 	}
-	delay(20000);                           /* the vendor's fts_reset_proc(): 20 ms low ... */
-	pin_output(PIN_RESET, true);
-	delay(200000);                          /* ... then 200 ms before the chip is asked */
+	delay(20000);
+	mtk6785_touch_gpio_output(pins, PIN_RESET, true);
+	delay(200000);  /* focaltech_core.c fts_reset_proc(200) settle time before probing ID */
 
 	for (unsigned i = 0; i < 20; i++) {
 		if (fts_read_reg(FTS_REG_CHIP_ID, &high) &&
 		    fts_read_reg(FTS_REG_CHIP_ID2, &low) &&
 		    (((uint32_t)high << 8) | low) == FTS_CHIP_ID) {
+			/*
+			 * The chip keeps whatever power mode it had when Android
+			 * suspended (fts_write_reg(FTS_REG_POWER_MODE, 0x03) in
+			 * tpd_suspend). VTP LDO2 is never cycled here, so the
+			 * hardware reset alone left it asleep: run v4/v5 showed
+			 * no IRQ for 78-108 s, then normal touch once something
+			 * woke it. Explicitly select ACTIVE and turn the gesture
+			 * engine off, and log what the chip reported first.
+			 */
+			uint8_t mode = 0xff, gesture = 0xff, after = 0xff;
+			bool have_mode = fts_read_reg(FTS_REG_POWER_MODE, &mode);
+			bool have_gesture = fts_read_reg(FTS_REG_GESTURE_EN, &gesture);
+			bool woke = fts_write_reg(FTS_REG_POWER_MODE, FTS_POWER_MODE_ACTIVE) &&
+			    fts_write_reg(FTS_REG_GESTURE_EN, 0) &&
+			    fts_read_reg(FTS_REG_POWER_MODE, &after);
+
+			printf("mtk6785touch: wake: power mode %#x gesture %#x -> %#x (%s)\n",
+			    have_mode ? mode : 0xff, have_gesture ? gesture : 0xff,
+			    after, woke ? "active" : "no answer");
+			delay(10000);
 			return true;
+		}
+		if (!i2c0.ready) {
+			return false;
 		}
 		delay(10000);
 	}
@@ -655,13 +596,97 @@ touch_power_on(void)
 	return false;
 }
 
+#define FTS_DRAIN_LIMIT         4
+#define FTS_DIAG_SECONDS        5
+#define FTS_DIAG_SUMMARIES      30
+#define FTS_DIAG_EDGE_LINES     64
+#define FTS_DIAG_REJECT_LINES   8   /* per count-related reason */
+
+struct fts_diag {
+	unsigned polls, low, capped, reads, errors, malformed, posts, downs, ups;
+	unsigned rejected[1 - MTK6785_FTS_COUNT_MISMATCH];
+	unsigned summaries, edge_lines;
+	uint64_t max_gap, max_read;
+};
+
+static uint64_t
+diag_us(uint64_t ticks)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(ticks, &ns);
+	return ns / NSEC_PER_USEC;
+}
+
+/* Bounded touch_lat=1 details: the console is cropped, but the watcher also saves host_keep. */
+static void fts_diag_line(const char *format, ...) __printflike(1, 2);
+
+static void
+fts_diag_line(const char *format, ...)
+{
+	char line[224];
+	va_list ap;
+
+	va_start(ap, format);
+	vsnprintf(line, sizeof(line) - 1, format, ap);
+	va_end(ap);
+	size_t length = strlen(line);
+	line[length++] = '\n';
+	line[length] = 0;
+	loader_log_line(line);
+#ifdef HAKIOS_MTK6785_MALI
+	hakios_mtk6785_host_keep_append(line, length);
+#endif
+}
+
+static void
+fts_diag_summary(struct fts_diag *stats)
+{
+	uint64_t at = diag_us(mach_absolute_time());
+
+	fts_diag_line("mtk6785touch: stats at_us=%llu polls=%u low=%u capped=%u reads=%u errors=%u posts=%u down=%u up=%u",
+	    at, stats->polls, stats->low, stats->capped, stats->reads, stats->errors, stats->posts, stats->downs, stats->ups);
+	fts_diag_line("mtk6785touch: rejects at_us=%llu bad_len=%u bad_count=%u bad_record=%u empty=%u zero_live=%u mismatch=%u max_gap_us=%llu max_xfer_us=%llu",
+	    at, stats->rejected[-MTK6785_FTS_BAD_LENGTH], stats->rejected[-MTK6785_FTS_BAD_COUNT],
+	    stats->rejected[-MTK6785_FTS_BAD_RECORD], stats->rejected[-MTK6785_FTS_NO_RECORDS],
+	    stats->rejected[-MTK6785_FTS_ACTIVE_AT_ZERO], stats->rejected[-MTK6785_FTS_COUNT_MISMATCH],
+	    diag_us(stats->max_gap), diag_us(stats->max_read));
+	stats->max_gap = stats->max_read = 0;
+}
+
+static void
+fts_diag_frame(struct fts_diag *stats, int posted, const struct mtk6785_fts_frame_info *info,
+    uint64_t read_at, uint64_t elapsed)
+{
+	if (posted < 0) {
+		unsigned rejected = ++stats->rejected[-posted];
+		if ((posted == MTK6785_FTS_COUNT_MISMATCH || posted == MTK6785_FTS_ACTIVE_AT_ZERO) &&
+		    rejected <= FTS_DIAG_REJECT_LINES) {
+			fts_diag_line("mtk6785touch: count reject at_us=%llu read=%u header=%u active=%u result=%d",
+			    diag_us(read_at), stats->reads, info->points, info->active, posted);
+		}
+		return;
+	}
+	stats->downs += __builtin_popcount(info->down);
+	stats->ups += __builtin_popcount(info->up);
+	if ((info->down || info->up) && stats->edge_lines < FTS_DIAG_EDGE_LINES) {
+		stats->edge_lines++;
+		fts_diag_line("mtk6785touch: edge at_us=%llu read=%u xfer_us=%llu down_mask=%#x up_mask=%#x",
+		    diag_us(read_at), stats->reads, diag_us(elapsed), info->down, info->up);
+	}
+}
+
 static void
 touch_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	uint8_t report_buffer[1 + FTS_REPORT_LEN];
-	uint32_t poll_us = 8000;
+	uint8_t frame[MTK6785_FTS_REPORT_LEN];
+	uint32_t poll_us = 8000, charger = 0, latency = 0;
+	struct fts_diag stats = { 0 };
+	uint64_t previous_poll = 0, diag_interval = 0, next_diag = 0;
+	static char poll_event;
 
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
+	PE_parse_boot_argn("touch_lat", &latency, sizeof(latency));
 	if (poll_us < 1000 || poll_us > 100000) {
 		poll_us = 8000;
 	}
@@ -678,7 +703,10 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
 		printf("mtk6785touch: cannot map the registers\n");
 		return;
 	}
-	if (kmem_alloc_contig(kernel_map, &dma_buf, 256, PAGE_MASK, 0, 0,
+	if (!clocks_on()) {
+		return;
+	}
+	if (kmem_alloc_contig(kernel_map, &dma_buf, DMA_BUF_SIZE, PAGE_MASK, 0, 0,
 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		printf("mtk6785touch: no contiguous DMA memory\n");
 		return;
@@ -690,36 +718,107 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
 		return;
 	}
 	dma_pa = ptoa_64(pn);
+	clock_interval_to_absolutetime_interval(I2C_XFER_TIMEOUT_US, NSEC_PER_USEC, &i2c_xfer_timeout);
 
 	pin_mode(PIN_SCL0, PIN_FUNC_I2C);
 	pin_mode(PIN_SDA0, PIN_FUNC_I2C);
 	pin_mode(PIN_SCL5, PIN_FUNC_I2C);
 	pin_mode(PIN_SDA5, PIN_FUNC_I2C);
+	i2c0.timing = mtk6785_touch_i2c_timing(false);
+	i2c5.timing = mtk6785_touch_i2c_timing(true);
+	if (!i2c_init(&i2c0) || !i2c_init(&i2c5)) {
+		return;
+	}
+	printf("mtk6785touch: i2c0 fast/open-drain, i2c5 HS/push-pull (HS %#x)\n",
+	    rd16(i2c5.regs, I2C_HS));
+	if (PE_parse_boot_argn("mtk_charger_probe", &charger, sizeof(charger)) && charger == 1) {
+		charger_probe();
+	}
+	if (!i2c5.ready) {
+		return;
+	}
+	const struct mtk6785_touch_mmio pins = { (void *)gpio, mmio_read, mmio_write };
+	mtk6785_touch_gpio_input(&pins, PIN_IRQ);
 	pin_mode(PIN_IRQ, 0);
-	pin_input(PIN_IRQ);
 	pin_pull_up(PIN_IRQ);
-	pin_mode(PIN_RESET, 0);
-	clocks_on();
-	i2c_init(&i2c0);
-	i2c_init(&i2c5);
-	if (!touch_power_on()) {
+	if (!touch_power_on(&pins)) {
 		return;
 	}
 	printf("mtk6785touch: the FT5452 is up; its line is %s, looked at every %u us\n",
 	    pin_level(PIN_IRQ) ? "idle" : "asserted", poll_us);
+	bool trace = latency == 1;
+	if (trace) {
+		uint32_t epoch = 0;
 
-	for (unsigned tick = 1;; tick++) {
-		while (!pin_level(PIN_IRQ)) {
-			if (!fts_report(report_buffer)) {
+		PE_parse_boot_argn("epoch", &epoch, sizeof(epoch));
+		clock_interval_to_absolutetime_interval(FTS_DIAG_SECONDS, NSEC_PER_SEC, &diag_interval);
+		next_diag = mach_absolute_time() + diag_interval;
+		fts_diag_line("mtk6785touch: diag epoch=%u poll_us=%u strict parser, GPIO level sampling", epoch, poll_us);
+	}
+
+	for (;;) {
+		uint64_t poll_at = trace ? mach_absolute_time() : 0;
+		unsigned n;
+
+		if (trace && previous_poll && poll_at - previous_poll > stats.max_gap) {
+			stats.max_gap = poll_at - previous_poll;
+		}
+		previous_poll = poll_at;
+		stats.polls++;
+		/* Never monopolize the worker if the interrupt line stays asserted. */
+		for (n = 0; n < FTS_DRAIN_LIMIT && !pin_level(PIN_IRQ); n++) {
+			stats.low += n == 0;
+			stats.reads++;
+			uint64_t start = trace ? mach_absolute_time() : 0;
+			bool ok = fts_report(frame);
+			uint64_t read_at = trace ? mach_absolute_time() : 0;
+			uint64_t elapsed = read_at - start;
+			if (elapsed > stats.max_read) {
+				stats.max_read = elapsed;
+			}
+			if (!ok) {
+				stats.errors++;
+				if (!i2c0.ready) {
+					unsigned released = hakios_mtk6785_touch_release_all();
+					if (trace) {
+						stats.posts += released;
+						stats.ups += released;
+						fts_diag_line("mtk6785touch: transport stopped, forced_up=%u", released);
+						fts_diag_summary(&stats);
+					}
+					return;
+				}
 				break;
 			}
-			report(report_buffer, sizeof(report_buffer));
+			struct mtk6785_fts_frame_info info;
+			int posted = hakios_mtk6785_touch_frame(frame, sizeof(frame), trace ? &info : NULL);
+			if (stats.reads - stats.errors <= 8) {
+				printf("mtk6785touch: report %02x %02x %02x %02x %02x %02x %02x %02x -> %d\n",
+				    frame[0], frame[1], frame[2], frame[3], frame[4], frame[5], frame[6], frame[7], posted);
+			}
+			if (posted < 0) {
+				stats.malformed++;
+			} else {
+				stats.posts += posted;
+			}
+			if (trace) {
+				fts_diag_frame(&stats, posted, &info, read_at, elapsed);
+			}
 		}
-		if (tick % (60 * (1000000 / poll_us)) == 0) {
-			printf("mtk6785touch: so far %u reports and %u finger positions; the line is %s\n",
-			    reports, touches, pin_level(PIN_IRQ) ? "idle" : "asserted");
+		stats.capped += n == FTS_DRAIN_LIMIT;
+		if (trace && poll_at >= next_diag && stats.summaries < FTS_DIAG_SUMMARIES) {
+			fts_diag_summary(&stats);
+			stats.summaries++;
+			next_diag = poll_at + diag_interval;
+		} else if (!trace && stats.polls % (60 * (1000000 / poll_us)) == 0) {
+			printf("mtk6785touch: %u reports, %u malformed, %u I2C failures, %u events; the line is %s\n",
+			    stats.reads - stats.errors, stats.malformed, i2c0.failures, stats.posts,
+			    pin_level(PIN_IRQ) ? "idle" : "asserted");
 		}
-		delay(poll_us);
+		uint64_t deadline;
+		clock_interval_to_deadline(poll_us, NSEC_PER_USEC, &deadline);
+		assert_wait_deadline((event_t)&poll_event, THREAD_UNINT, deadline);
+		thread_block(THREAD_CONTINUE_NULL);
 	}
 }
 

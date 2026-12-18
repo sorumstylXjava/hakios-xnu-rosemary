@@ -83,6 +83,13 @@
 #ifndef BOARD_BIG_CORES_CLOCK
 #define BOARD_BIG_CORES_CLOCK   1
 #endif
+/* A board whose big cluster the loader raises itself (MT6785): MHz and its rail, or 0. */
+#ifndef BOARD_BIG_CPU_MHZ
+#define BOARD_BIG_CPU_MHZ       0
+#endif
+#ifndef BOARD_BIG_CPU_UV
+#define BOARD_BIG_CPU_UV        0
+#endif
 
 /* The AP UART the loader prints to as well as the screen. */
 #ifndef BOARD_UART_BASE
@@ -112,6 +119,10 @@
 #endif
 
 /* XNU's physical memory window: physBase and memSize from the boot arguments. */
+/* iOS's points-to-pixels factor: 3 is an iPhone at 1080x2400 (360x800 points). */
+#ifndef BOARD_DISPLAY_SCALE
+#define BOARD_DISPLAY_SCALE     2
+#endif
 #ifndef BOARD_XNU_PHYS_BASE
 #define BOARD_XNU_PHYS_BASE     0xc0000000ULL
 #endif

@@ -128,3 +128,19 @@ __pycache__/
 # Android platform-tools for xl on a Mac (tools/macos-bin/README.md): not part of the repository
 /tools/macos-bin/platform-tools
 /xnu-deps/hostinc/uuid
+
+# local build/artifacts (jangan di-push)
+/output/
+/logs/
+/backup/
+/build-payload.bin
+/hakios-kernel
+/xnu-flashed-slot_a.img
+/xnu-build.log
+/.config
+/mtk/loader/*.tmp
+**/__pycache__/
+*.pyc
+
+# AGENTS.md ikut di-push (sebelumnya ter-ignore oleh whitelist)
+!/AGENTS.md

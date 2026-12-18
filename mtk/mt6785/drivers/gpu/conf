@@ -4,10 +4,12 @@
 
 driver MTK6785_MALI
 	file    bsd/dev/hakios.mtk6785_mali.c
+	file    bsd/dev/hakios.mtk6785_mfg_clock.c
 	file    iokit/Kernel/hakios.mtk6785_mali.cpp iokitcpp
+	requires MTK6785_PMIC
 	default n
 	help    the Mali-G76 MC4 of an MT6785 phone brought up from the kernel (mali=1): the six MFG power domains in the
-	help    SPM, mfg_sel on mainpll_d5, the bus protection between the GPU and the chip, BG3D in mfgcfg at 0x13fbf000,
+	help    SPM, verified mfg_sel (clk26m by default), bus protection, BG3D in mfgcfg at 0x13fbf000,
 	help    its MMU and a queue of jobs; and HakiosMali, panfrost's DRM interface as an IOKit service for Mesa and a
 	help    Metal driver. The page tables are AArch64 4K, three or four levels, as GPU_MMU_FEATURES says the GPU's
 	help    address bits need. Also kern.hakios.say, the lines user space puts in the log, and kern.hakios.host_keep

@@ -216,6 +216,8 @@ static const struct cdevsw touch_cdevsw = {
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
+#include "hakios.mtk6785.h"
+
 void
 hakios_input_init(void)
 {
@@ -232,11 +234,14 @@ hakios_input_init(void)
 	hakios_buttons_init();
 	hakios_mtk_keys_init();
 	hakios_battery_init();
+	hakios_mtk6785_battery_probe_init();
 	hakios_ufs_init();
 	hakios_net_init();
 	hakios_adreno_init();
 	hakios_mali_init();
 	hakios_mtk_connsys_init();
+	hakios_mtk6785_emi_init();             /* first: the power test may need the window */
+	hakios_mtk6785_connsys_probe_init();
 	hakios_mt6833_ccci_init();
 	hakios_mtk_scp_init();
 	hakios_wifi_init();

@@ -1,0 +1,19 @@
+driver MTK6785_CONNSYS
+	file    bsd/dev/hakios.mtk6785_connsys.c
+	file    bsd/dev/hakios.mtk6785_connsys_ap.c
+	file    bsd/dev/hakios.mtk6785_connsys_power.c
+	file    bsd/dev/hakios.mtk6785_emi.c
+	file    bsd/dev/hakios.mtk6785_rompatch.c
+	file    bsd/dev/hakios.mtk6785_wmt.c
+	file    bsd/dev/hakios.mtk6785_wlan.c
+	file    iokit/Kernel/hakios.mtk6785_wlan_glue.cpp iokitcpp
+	default n
+	help    mtk_connsys_probe=1: read CONNSYS power acknowledgements and bus protection on the AP side.
+	help    mtk_connsys_ap_cycle=1: experimental isolated AP switch round-trip; off by default, host-tested only.
+	help    mtk_wifi_power=1: vendor-order CONNSYS power-on up to the IP_VER read, then vendor power-off and restore.
+	help    mtk_wifi_rompatch=1: stage C; copy the three ROM patches (payload firmware_mcu/bt/wifi) before the MCU reset.
+	help    mtk_wifi_wmt=1: stage D; stage C plus BTIF/STP-MAND PDA download of firmware_mcupatch, WMT reset, SET_CHIP_ID, QUERY_A_DIE.
+	help    consys_fw_pa=0x...: physical address of the loader's ROM-patch table (stage C).
+	help    mtk_wifi_wlan=1: stage E2; stage D/E1 plus FUNC_CTRL(WIFI,on) and the WLAN RAM download (firmware_wlanram).
+	help    mtk_emi=1: take the 4 MiB EMI window at 0xff000000, zero it, remap it and lock MPU region 27 (stage A).
+	help    No mode uploads firmware or leaves the radio powered.

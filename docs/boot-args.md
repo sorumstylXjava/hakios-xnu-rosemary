@@ -2,13 +2,13 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **342 arguments**: 292 read by the kernel, 14 by the loader, 46 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **359 arguments**: 309 read by the kernel, 14 by the loader, 46 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list.
 
 Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl kern.bootargs`).
 
-## GPU and display (84)
+## GPU and display (86)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -75,14 +75,16 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `gltrace_shaders` | U | `eagl.c` | `CONFIG_GLTRACE_SHADERS` |  |
 | `gltrace_uniforms` | U | `eagl.c` | `CONFIG_GLTRACE_UNIFORMS` |  |
 | `glwait` | U | `eagl.c` | `CONFIG_GLWAIT` |  |
-| `gpu` | K | `hakios.adreno.c` | `CONFIG_GPU` |  |
+| `gpu` | K | `hakios.adreno.c`, `hakios.mt6833_mali.c` | `CONFIG_GPU` |  |
 | `gpu_cached` | K | `hakios.gpu.cpp` | `CONFIG_GPU_CACHED` |  |
 | `gpu_exact` | K | `hakios.adreno.c` | `CONFIG_GPU_EXACT` |  |
 | `gpu_keep` | K | `hakios.gpu.cpp` | `CONFIG_GPU_KEEP` |  |
 | `gpu_log` | K | `hakios.adreno.c` | `CONFIG_GPU_LOG` |  |
-| `mali` | K | `hakios.mali.c` | `CONFIG_MALI` |  |
-| `mali_fastmap` | K | `hakios.mali.c` | `CONFIG_MALI_FASTMAP` |  |
-| `mali_trace` | K | `hakios.mali.c` | `CONFIG_MALI_TRACE` |  |
+| `mali` | K | `hakios.mali.c`, `hakios.mt6833_mali.c`, `hakios.mtk6785_mali.c` | `CONFIG_MALI` |  |
+| `mali_fastmap` | K | `hakios.mali.c`, `hakios.mtk6785_mali.c` | `CONFIG_MALI_FASTMAP` |  |
+| `mali_mhz` | K | `hakios.mtk6785_mali.c`, `hakios.mtk_keys.c` | `CONFIG_MALI_MHZ` |  |
+| `mali_trace` | K | `hakios.mali.c`, `hakios.mtk6785_mali.c` | `CONFIG_MALI_TRACE` |  |
+| `mali_volt` | K | `hakios.mtk6785_mali.c` | `CONFIG_MALI_VOLT` |  |
 | `metal` | KU | `HakiosMetal.m`, `MiniIOMobileFramebuffer.cpp` | `CONFIG_METAL` |  |
 | `rec_mb` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_REC_MB` |  |
 | `rec_ring` | K | `MiniIOMobileFramebuffer.cpp` | `CONFIG_REC_RING` |  |
@@ -94,7 +96,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `surf_lockwait` | K | `MiniIOSurface.cpp` | `CONFIG_SURF_LOCKWAIT` |  |
 | `surftrace` | K | `MiniIOSurface.cpp` | `CONFIG_SURFTRACE` |  |
 | `surftrace_of` | K | `MiniIOSurface.cpp` | `CONFIG_SURFTRACE_OF` |  |
-| `touch_lat` | KU | `MiniIOMobileFramebuffer.cpp`, `eagl.c`, `hakios.goodix.c`, `hakios.gpu.cpp`, `hakios.input.c`, `inject.c`, `inject_sb.c` | `CONFIG_TOUCH_LAT` |  |
+| `touch_lat` | KU | `MiniIOMobileFramebuffer.cpp`, `eagl.c`, `hakios.goodix.c`, `hakios.gpu.cpp`, `hakios.input.c`, `hakios.mtk6785_touch.c`, `inject.c`, `inject_sb.c` | `CONFIG_TOUCH_LAT` |  |
 | `vblur` | U | `eagl.c` | `CONFIG_VBLUR` |  |
 
 ## Security stand-ins (1)
@@ -103,12 +105,20 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 |---|---|---|---|---|
 | `privs` | K | `kern_minimac.c` | `CONFIG_PRIVS` |  |
 
-## Wi-Fi (32)
+## Wi-Fi (40)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
-| `connsys_step` | K | `hakios.mtk_connsys.c` | `CONFIG_CONNSYS_STEP` |  |
-| `wifi` | K | `hakios.wifi.c` | `CONFIG_WIFI` |  |
+| `connsys_emi_pa` | K | `hakios.mtk6785_connsys.c` | `CONFIG_CONNSYS_EMI_PA` |  |
+| `connsys_step` | K | `hakios.mt6833_connsys.c`, `hakios.mtk_connsys.c` | `CONFIG_CONNSYS_STEP` |  |
+| `consys_fw_pa` | K | `hakios.mtk6785_connsys.c` | `CONFIG_CONSYS_FW_PA` |  |
+| `mtk_connsys_ap_cycle` | K | `hakios.mtk6785_connsys.c` | `CONFIG_MTK_CONNSYS_AP_CYCLE` |  |
+| `mtk_connsys_probe` | K | `hakios.mtk6785_connsys.c` | `CONFIG_MTK_CONNSYS_PROBE` |  |
+| `mtk_emi` | K | `hakios.mtk6785_emi.c` | `CONFIG_MTK_EMI` |  |
+| `mtk_wifi_power` | K | `hakios.mtk6785_connsys.c` | `CONFIG_MTK_WIFI_POWER` |  |
+| `mtk_wifi_rompatch` | K | `hakios.mtk6785_connsys.c` | `CONFIG_MTK_WIFI_ROMPATCH` |  |
+| `mtk_wifi_wmt` | K | `hakios.mtk6785_connsys.c` | `CONFIG_MTK_WIFI_WMT` |  |
+| `wifi` | K | `hakios.mt6833_connsys.c`, `hakios.wifi.c` | `CONFIG_WIFI` |  |
 | `wifi_again` | K | `hakios.wifi.c` | `CONFIG_WIFI_AGAIN` |  |
 | `wifi_ask` | K | `hakios.wifi.c` | `CONFIG_WIFI_ASK` |  |
 | `wifi_ba` | K | `lx_80211.c` | `CONFIG_WIFI_BA` | implied by wifi=1 |
@@ -140,11 +150,13 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `wifi_watch` | K | `hakios.wifi.c` | `CONFIG_WIFI_WATCH` |  |
 | `wifi_wide` | K | `lx_80211.c` | `CONFIG_WIFI_WIDE` | implied by wifi=1 |
 
-## Cellular (53)
+## Cellular (55)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
-| `modem` | K | `hakios.mpss.c` | `CONFIG_MODEM` |  |
+| `carrier_apn` | K | `hakios.mt6833_ccci.c` | `CONFIG_CARRIER_APN` |  |
+| `cellular` | K | `hakios.mt6833_ccci.c` | `CONFIG_CELLULAR` |  |
+| `modem` | K | `hakios.mpss.c`, `hakios.mt6833_ccci.c` | `CONFIG_MODEM` |  |
 | `modem_again` | K | `hakios.mpss.c` | `CONFIG_MODEM_AGAIN` |  |
 | `modem_apn` | K | `hakios.mpss.c` | `CONFIG_MODEM_APN` |  |
 | `modem_buffer` | K | `hakios.mpss.c` | `CONFIG_MODEM_BUFFER` |  |
@@ -227,7 +239,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `rec_sound` | K | `hakios.audio.c` | `CONFIG_REC_SOUND` |  |
 | `rec_sound_fed` | K | `hakios.audio.c` | `CONFIG_REC_SOUND_FED` |  |
 | `rec_sound_mic` | K | `hakios.audio.c` | `CONFIG_REC_SOUND_MIC` |  |
-| `sound` | K | `hakios.sound.c` | `CONFIG_SOUND` |  |
+| `sound` | K | `hakios.mt6833_audio.c`, `hakios.sound.c` | `CONFIG_SOUND` |  |
 | `sound_below` | K | `hakios.sound.c` | `CONFIG_SOUND_BELOW` |  |
 | `sound_gain` | K | `hakios.sound.c` | `CONFIG_SOUND_GAIN` |  |
 | `sound_guard_as` | K | `hakios.sound.c` | `CONFIG_SOUND_GUARD_AS` |  |
@@ -254,24 +266,26 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `cam_shutter` | K | `hakios.camera.c` | `CONFIG_CAM_SHUTTER` |  |
 | `cam_vblank` | K | `hakios.camera.c` | `CONFIG_CAM_VBLANK` |  |
 
-## Touch and buttons (12)
+## Touch and buttons (14)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
-| `buttons` | K | `hakios.buttons.c`, `hakios.mtk_keys.c` | `CONFIG_BUTTONS` |  |
+| `buttons` | K | `hakios.buttons.c`, `hakios.mt6833_keys.c`, `hakios.mtk6785_keys.c`, `hakios.mtk_keys.c` | `CONFIG_BUTTONS` |  |
 | `buttons_steps` | K | `hakios.buttons.c` | `CONFIG_BUTTONS_STEPS` |  |
-| `keylog` | K | `hakios.mtk_keys.c` | `CONFIG_KEYLOG` |  |
-| `mali_mhz` | K | `hakios.mtk_keys.c` | `CONFIG_MALI_MHZ` |  |
+| `epoch` | K | `GenericARMPE.cpp`, `hakios.mtk6785_touch.c` |  | xl (the host's clock) |
+| `keylog` | K | `hakios.mt6833_keys.c`, `hakios.mtk6785_keys.c`, `hakios.mtk_keys.c` | `CONFIG_KEYLOG` |  |
+| `mtk_charger_probe` | K | `hakios.mtk6785_touch.c` | `CONFIG_MTK_CHARGER_PROBE` |  |
 | `mtk_cpufreq` | K | `hakios.mtk_keys.c` | `CONFIG_MTK_CPUFREQ` |  |
 | `scp_step` | K | `hakios.mtk_scp.c` | `CONFIG_SCP_STEP` |  |
-| `touch_flip` | K | `hakios.goodix.c` | `CONFIG_TOUCH_FLIP` |  |
-| `touch_poll_us` | K | `hakios.goodix.c`, `hakios.tcm.c` | `CONFIG_TOUCH_POLL_US` |  |
+| `touch_flip` | K | `hakios.goodix.c`, `hakios.mt6833_touch.c` | `CONFIG_TOUCH_FLIP` |  |
+| `touch_poll_us` | K | `hakios.goodix.c`, `hakios.mt6833_touch.c`, `hakios.mtk6785_touch.c`, `hakios.tcm.c` | `CONFIG_TOUCH_POLL_US` |  |
 | `touch_rate` | K | `hakios.goodix.c` | `CONFIG_TOUCH_RATE` |  |
 | `touch_spi_hz` | K | `hakios.goodix.c` | `CONFIG_TOUCH_SPI_HZ` |  |
-| `touchscreen` | K | `hakios.buttons.c`, `hakios.goodix.c`, `hakios.tcm.c` | `CONFIG_TOUCHSCREEN` |  |
+| `touch_test` | K | `hakios.mt6833_touch.c` | `CONFIG_TOUCH_TEST` |  |
+| `touchscreen` | K | `hakios.buttons.c`, `hakios.goodix.c`, `hakios.mt6833_touch.c`, `hakios.mtk6785_touch.c`, `hakios.tcm.c` | `CONFIG_TOUCHSCREEN` |  |
 | `virtio_input` | K | `hakios.virtio_input.c` | `CONFIG_VIRTIO_INPUT` |  |
 
-## Storage and APFS (43)
+## Storage and APFS (45)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
@@ -306,6 +320,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `apfs_write_path` | K | `hakios.apfs_check.c` | `CONFIG_APFS_WRITE_PATH` |  |
 | `ufs_bench` | K | `hakios.ufs.c` | `CONFIG_UFS_BENCH` |  |
 | `ufs_check` | K | `hakios.ufs.c` | `CONFIG_UFS_CHECK` |  |
+| `ufs_lun` | K | `hakios.mtk6785_ufs.c` | `CONFIG_UFS_LUN` |  |
 | `ufs_native` | KL | `hakios.ufs.c`, `loader.c` | `CONFIG_UFS_NATIVE` |  |
 | `ufs_native_bench` | K | `hakios.ufs.c` | `CONFIG_UFS_NATIVE_BENCH` |  |
 | `ufs_native_buffer` | K | `hakios.ufshc.c` | `CONFIG_UFS_NATIVE_BUFFER` |  |
@@ -314,6 +329,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ufs_native_leave` | K | `hakios.ufshc.c` | `CONFIG_UFS_NATIVE_LEAVE` |  |
 | `ufs_native_slots` | K | `hakios.ufshc.c` | `CONFIG_UFS_NATIVE_SLOTS` |  |
 | `ufs_native_spin` | K | `hakios.ufshc.c` | `CONFIG_UFS_NATIVE_SPIN` |  |
+| `ufs_part` | K | `hakios.mtk6785_ufs.c` | `CONFIG_UFS_PART` |  |
 | `ufs_shared_pa` | K | `hakios.ufs.c` |  | the loader (the address of its block-service page) |
 | `ufs_write` | KL | `hakios.ufs.c`, `loader.c` | `CONFIG_UFS_WRITE` |  |
 | `var_save_ms` | K | `hakios.ufs.c` | `CONFIG_VAR_SAVE_MS` |  |
@@ -337,10 +353,11 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `torch_max_s` | K | `hakios.torch.c` | `CONFIG_TORCH_MAX_S` |  |
 | `torch_secs` | K | `hakios.torch.c` | `CONFIG_TORCH_SECS` |  |
 
-## Chip, thermal and PMIC (10)
+## Chip, thermal and PMIC (11)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
+| `mtk_battery_probe` | K | `hakios.mtk6785_pmic.c` | `CONFIG_MTK_BATTERY_PROBE` |  |
 | `pmic` | K | `hakios.pmic.c` | `CONFIG_PMIC` |  |
 | `pmic_list` | K | `hakios.pmic.c` | `CONFIG_PMIC_LIST` |  |
 | `soc_smem_size` | K | `hakios.socinfo.c` | `CONFIG_SOC_SMEM_SIZE` |  |
@@ -371,8 +388,6 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ddr_rest` | K | `hakios.cpufreq.c` | `CONFIG_DDR_REST` |  |
 | `ddr_vote` | K | `hakios.cpufreq.c` | `CONFIG_DDR_VOTE` |  |
 | `emmc_root` | K | `(patch)` | `CONFIG_EMMC_ROOT` |  |
-| `ufs_root` | K | `(patch)` | `CONFIG_UFS_ROOT` |  |
-| `epoch` | K | `GenericARMPE.cpp` |  | xl (the host's clock) |
 | `hv_wdt_pet` | K | `loader_return.c` |  | the loader, when it has armed the watchdog (the runner also passes it) |
 | `loader_return_after` | KL | `loader.c`, `loader_return.c` |  | xl (XL_SECS) |
 | `machine_name` | K | `GenericARMPE.cpp` | `CONFIG_MACHINE_NAME` |  |
@@ -386,6 +401,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `syssleep` | K | `(patch)` | `CONFIG_SYSSLEEP` |  |
 | `systrace` | K | `(patch)`, `user_exception_trace.c` | `CONFIG_SYSTRACE` |  |
 | `systrace_name` | K | `(patch)` | `CONFIG_SYSTRACE_NAME` |  |
+| `ufs_root` | K | `(patch)` | `CONFIG_UFS_ROOT` |  |
 | `xpcproxy_idversion` | K | `(patch)` | `CONFIG_XPCPROXY_IDVERSION` |  |
 
 ## Debugging (6)
