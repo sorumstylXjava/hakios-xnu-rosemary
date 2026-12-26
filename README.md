@@ -102,7 +102,7 @@ docs/                    # docs/wifi-mt6785.md, boot-args, and other technical d
 This repo still includes the MT6768/MT6833 layers from upstream as structural reference; the active target — and the only one whose status is recorded here — is **rosemary (MT6785)**.
 
 ---
-
+**by:Java_nih_deks**
 ## License
 
 XNU kernel components are subject to the **Apple Public Source License (APSL 2.0)**. MediaTek platform drivers, the loader shim, and device layers are licensed under the **MIT License**
