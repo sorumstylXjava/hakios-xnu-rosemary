@@ -1,78 +1,78 @@
-# HakiOS untuk Xiaomi Redmi Note 10S (`rosemary`, MediaTek MT6785)
+# HakiOS for Xiaomi Redmi Note 10S (`rosemary`, MediaTek MT6785)
 
-Port kernel Darwin/XNU 22.5.0 (`xnu-8796.121.2`) dan userland iOS 16.5 ke **Xiaomi Redmi Note 10S** (`rosemary`, MediaTek Helio G95 / MT6785), dibangun di atas fondasi proyek [HakiOS](https://github.com/oosexgang).
+Port of the Darwin/XNU 22.5.0 kernel (`xnu-8796.121.2`) and iOS 16.5 userland to the **Xiaomi Redmi Note 10S** (`rosemary`, MediaTek Helio G95 / MT6785), built on top of the [HakiOS](https://github.com/oosexgang) project.
 
-Dokumen ini hanya merangkum status yang **sudah terbukti di HP fisik**. Log, angka pengukuran, daftar boot-arg, dan riwayat percobaan ada di [`AGENTS.md`](AGENTS.md); detail Wi-Fi MT6785 ada di [`docs/wifi-mt6785.md`](docs/wifi-mt6785.md).
+This document only summarizes status that has been **proven on a physical phone**. Logs, measurement numbers, boot-arg lists, and experiment history are in [`AGENTS.md`](AGENTS.md); MT6785 Wi-Fi details are in [`docs/wifi-mt6785.md`](docs/wifi-mt6785.md).
 
-> **Ringkasan status (2026-12-18):** XNU boot sampai SpringBoard di panel native 1080×2400; render UI lewat CoreAnimation → GLES/Mesa Panfrost di Mali-G76 (bukan Metal); root APFS dan kedua cryptex dibaca dari partisi `xnusys` lewat driver UFS *read-only*; touch FocalTech FT5452, tombol volume, tombol power, persentase baterai, dan status charger bekerja; Wi-Fi/CONNSYS terbukti sampai tahap E1 (STP full mode), sedangkan tahap E2 baru sampai mengirim `WIFI_START` — belum ada ack, radio belum aktif. Audio, modem, Bluetooth, kamera, dan sensor belum ada driver.
+> **Status summary (2026-12-18):** XNU boots to SpringBoard on the native 1080×2400 panel; UI rendering goes through CoreAnimation → GLES/Mesa Panfrost on the Mali-G76 (not Metal); root APFS and both cryptexes are read from the `xnusys` partition via a *read-only* UFS driver; FocalTech FT5452 touch, volume buttons, power button, battery percentage, and charger status work; Wi-Fi/CONNSYS is proven up to stage E1 (STP full mode), while stage E2 only reaches sending `WIFI_START` — no ack yet, radio not active. Audio, modem, Bluetooth, camera, and sensors have no driver yet.
 
 ---
 
-## Status yang terbukti di HP
+## Status proven on the phone
 
-| Komponen | Status dan bukti |
+| Component | Status and evidence |
 | :--- | :--- |
-| **Boot & kernel** | XNU 22.5.0 boot di HP lewat `mtkloader`; GICv3, timer, dan userland Darwin berjalan sampai SpringBoard/`launchd.darwin`. |
-| **Display** | OVL0 di `0x14008000`, framebuffer LK terukur di `0x7bd20000`, panel native **1080×2400** (`MiniIOMobileFramebuffer`). `fb_flip=1` memakai dua buffer gambar di DRAM dan menghilangkan garis tear. |
-| **CPU** | Big cluster Cortex-A76 bisa dijalankan di **2002 MHz @ 1.100 V**; little cluster terbaca 1174 MHz. XNU memakai `cpus=4` selama bring-up. |
-| **Storage (UFS)** | Driver UFSHCI **read-only** di `0x11270000` menemukan `xnusys` di LUN 2. Volume APFS "System", OS cryptex, dan App cryptex dibaca dari flash; userland berjalan dengan root di UFS. Operasi tulis ditolak (`EROFS`/`B_WRITE`), tidak ada dukungan menulis partisi. |
-| **GPU / render** | Mali-G76 MC4 di `0x13040000` mencapai **step 6/6**; job `WRITE_VALUE` identity dan lewat page table GPU lulus. Clock 218 MHz (`mainpll_d5`), 420 MHz, dan 900 MHz (`MFGPLL`, VGPU 875 mV) terbukti di HP. CoreAnimation berjalan lewat **GLES/Mesa Panfrost zero-copy**, bukan driver Metal. |
-| **Touchscreen** | FocalTech **FT5452** di I2C0 `0x38`, reset GPIO2, IRQ GPIO1, baca report lewat AP-DMA. Dengan polling GPIO 1 ms: **10/10 swipe pendek masuk**, tap Settings langsung, 0 error I²C. Koordinat dinormalisasi ke seluruh panel 1080×2400. |
-| **Tombol** | Volume up/down lewat keypad `0x10010000` (setelah `KP_EN=1` dan debounce 1024), power lewat MT6359 `TOPSTATUS`. Volume HUD belum muncul karena userland minimal belum menyediakannya. |
-| **Baterai & charger** | MT6359 BATON mendeteksi baterai hadir; persentase baterai (mis. 99%) dibaca lewat `RTC_AL_MTH` dan ditampilkan `HakiosBattery` (IOPMPowerSource). Status charger MT6360 (`CHG_EN`, `CHG_STAT`, `PWR_RDY`) terbaca **read-only**; belum ada fuel gauge/charging control. |
+| **Boot & kernel** | XNU 22.5.0 boots on the phone via `mtkloader`; GICv3, timer, and Darwin userland run up to SpringBoard/`launchd.darwin`. |
+| **Display** | OVL0 at `0x14008000`, LK framebuffer measured at `0x7bd20000`, native panel **1080×2400** (`MiniIOMobileFramebuffer`). `fb_flip=1` uses two image buffers in DRAM and removes tearing. |
+| **CPU** | Big Cortex-A76 cluster can run at **2002 MHz @ 1.100 V**; little cluster reads 1174 MHz. XNU uses `cpus=4` during bring-up. |
+| **Storage (UFS)** | **Read-only** UFSHCI driver at `0x11270000` finds `xnusys` on LUN 2. APFS "System", OS cryptex, and App cryptex volumes are read from flash; userland runs as root on UFS. Writes are refused (`EROFS`/`B_WRITE`), no partition write support. |
+| **GPU / render** | Mali-G76 MC4 at `0x13040000` reaches **step 6/6**; identity `WRITE_VALUE` job and via-GPU-page-table job pass. Clocks of 218 MHz (`mainpll_d5`), 420 MHz, and 900 MHz (`MFGPLL`, VGPU 875 mV) are proven on the phone. CoreAnimation runs through **GLES/Mesa Panfrost zero-copy**, not the Metal driver. |
+| **Touchscreen** | FocalTech **FT5452** at I2C0 `0x38`, reset GPIO2, IRQ GPIO1, reads reports via AP-DMA. With 1 ms GPIO polling: **10/10 short swipes registered**, Settings taps work directly, 0 I²C errors. Coordinates are normalized to the full 1080×2400 panel. |
+| **Buttons** | Volume up/down via keypad `0x10010000` (after `KP_EN=1` and debounce 1024), power via MT6359 `TOPSTATUS`. Volume HUD does not appear yet because the minimal userland does not provide it. |
+| **Battery & charger** | MT6359 BATON detects battery presence; battery percentage (e.g. 99%) is read via `RTC_AL_MTH` and displayed by `HakiosBattery` (IOPMPowerSource). MT6360 charger status (`CHG_EN`, `CHG_STAT`, `PWR_RDY`) is read **read-only**; no fuel gauge/charging control yet. |
 
 ### Wi-Fi / CONNSYS MT6631
 
-| Tahap | Status |
+| Stage | Status |
 | :--- | :--- |
-| **A — EMI + MPU** | **Terbukti.** Window EMI 4 MiB di `0xff000000` diambil XNU, remap `INFRACFG_AO` diprogram, MPU region 27 di-SET via SMC (`smc=0` dua kali). |
-| **B — Power on/off** | **Terbukti.** Urutan vendor menyalakan CONNSYS (`IP_VER 0x10020600` cocok), lalu power-off dan restore penuh. |
-| **C — ROM patch** | **Terbukti.** ROM patch MCU/BT/Wi-Fi (blob milik HP) disalin ke window EMI; MCU mencapai idle `0x1d1e`. |
-| **D — WMT MAND** | **Terbukti.** BTIF polling + WAK, PDA MCU patch, `WMT_RESET`, `SET_CHIP_ID` (0x6785), dan `QUERY_A_DIE` berhasil. |
-| **E1 — STP full mode** | **Terbukti.** `QUERY_STP` MAND → `SET_STP` opsi `0x01680EDB` → `QUERY_STP` full mode menjawab `0x01680edb`. |
-| **E2 — firmware WLAN** | **Parsial.** v8/v9 mengunduh firmware lewat HIF/PDMA (HVR/FVR `0x8a00`, 3 ack `DOWNLOAD_CONFIG`, dua section EMI mismatch 0, TX HW ring 3 mengambil 14 paket) dan mengirim `WIFI_START` seq `0xe`. Namun **tidak ada `CMD_RESULT` untuk start**, `SW_SYNC0` tetap `0x4` (hanya `N9_DONE`), radio belum aktif, dan belum ada asosiasi/Apple80211. Power-off + restore tetap bersih. |
+| **A — EMI + MPU** | **Proven.** 4 MiB EMI window at `0xff000000` taken by XNU, `INFRACFG_AO` remap programmed, MPU region 27 SET via SMC (`smc=0` twice). |
+| **B — Power on/off** | **Proven.** Vendor sequence powers CONNSYS on (`IP_VER 0x10020600` matches), then full power-off and restore. |
+| **C — ROM patch** | **Proven.** MCU/BT/Wi-Fi ROM patch (the phone's own blob) copied to the EMI window; MCU reaches idle `0x1d1e`. |
+| **D — WMT MAND** | **Proven.** BTIF polling + WAK, PDA MCU patch, `WMT_RESET`, `SET_CHIP_ID` (0x6785), and `QUERY_A_DIE` succeed. |
+| **E1 — STP full mode** | **Proven.** `QUERY_STP` MAND → `SET_STP` option `0x01680EDB` → `QUERY_STP` full mode replies `0x01680edb`. |
+| **E2 — WLAN firmware** | **Partial.** v8/v9 downloads firmware via HIF/PDMA (HVR/FVR `0x8a00`, 3 `DOWNLOAD_CONFIG` acks, two EMI sections mismatch 0, TX HW ring 3 picks up 14 packets) and sends `WIFI_START` seq `0xe`. However there is **no `CMD_RESULT` for start**, `SW_SYNC0` stays `0x4` (only `N9_DONE`), the radio is not active, and there is no association/Apple80211 yet. Power-off + restore remains clean. |
 
 ---
 
-## Parsial, belum selesai, atau belum ada
+## Partial, unfinished, or not yet present
 
-- **Wi-Fi penuh:** driver WLAN, asosiasi, dan jaringan Darwin belum ada; penyebab hilangnya ack `WIFI_START` masih terbuka.
-- **Bluetooth, modem/cellular (CCCI), audio (AFE + AW87xxx), kamera, torch, haptic, sensor, thermal, USB:** belum ada driver.
-- **GPU:** bukan Metal. Buka/tutup aplikasi dan scroll masih punya biaya draw/shader/tekstur CoreAnimation di CPU; uji empat aplikasi pernah berhenti menggambar ~38 detik dengan sistem tetap hidup — penyebabnya belum tuntas.
-- **Touch:** sisa delay scroll/transisi ada di jalur render, bukan di driver I²C (post→event median ~0,7 ms, p90 ~2,7 ms).
-- **Return/guard:** timeout watcher pernah mengembalikan HP ke Android A, tetapi mekanisme *guarded return* belum diuji tuntas.
-
----
-
-## Status HP uji dan peringatan
-
-Perangkat uji: `D6K7PZ9HNNT8TCBU`. Per 2026-12-18 Android slot A sehat (`_a`, `sys.boot_completed=1`, KernelSU aktif), tetapi `boot_a` **masih berisi image XNU v9** yang chain-boot ke Android; restore stock dari `backup/2026-12-06-current/boot_a.img` (sha256 `1ea6e71e…f60bb2ee`) masih tertunda dan harus lewat fastboot yang dicapai dengan tombol fisik **Power + Volume Down**. BCB `misc` 32 byte pertama tetap nol.
-
-- **Jangan** memakai `adb reboot bootloader` (menulis BCB `bootonce-bootloader`).
-- **Jangan** mengandalkan `fastboot boot` di unit ini — LK memutus USB saat `Booting`; image uji ditulis ke slot boot dengan backup dan prosedur pemulihan.
-- Jangan menulis `userdata`, `super`, `preloader`, `lk`, `nvram`, `persist`, atau partisi lain; driver UFS MT6785 sengaja read-only.
-- Jangan meng-commit blob proprietary (firmware touch, CONNSYS/WLAN, audio) ke repo; firmware uji diambil dari `/vendor/firmware` milik HP sendiri.
+- **Full Wi-Fi:** no WLAN driver, association, or Darwin networking yet; the cause of the missing `WIFI_START` ack is still open.
+- **Bluetooth, modem/cellular (CCCI), audio (AFE + AW87xxx), camera, torch, haptic, sensors, thermal, USB:** no driver yet.
+- **GPU:** not Metal. Opening/closing apps and scrolling still incur CoreAnimation draw/shader/texture cost on the CPU; a four-app test once stopped drawing for ~38 seconds while the system stayed alive — cause not yet resolved.
+- **Touch:** remaining scroll/transition delay is in the render path, not the I²C driver (post→event median ~0.7 ms, p90 ~2.7 ms).
+- **Return/guard:** the timeout watcher once returned the phone to Android slot A, but the *guarded return* mechanism has not been fully tested.
 
 ---
 
-## Build dan validasi
+## Test phone status and warnings
+
+Test device: `D6K7PZ9HNNT8TCBU`. As of 2026-12-18 Android slot A is healthy (`_a`, `sys.boot_completed=1`, KernelSU active), but `boot_a` **still contains the XNU v9 image** that chain-boots to Android; restoring stock from `backup/2026-12-06-current/boot_a.img` (sha256 `1ea6e71e…f60bb2ee`) is still pending and must be done via fastboot, reached with the physical **Power + Volume Down** buttons. The first 32 bytes of `misc` BCB remain zero.
+
+- **Do not** use `adb reboot bootloader` (writes BCB `bootonce-bootloader`).
+- **Do not** rely on `fastboot boot` on this unit — LK drops USB while `Booting`; test images are written to the boot slot with a backup and recovery procedure.
+- Do not write `userdata`, `super`, `preloader`, `lk`, `nvram`, `persist`, or other partitions; the MT6785 UFS driver is intentionally read-only.
+- Do not commit proprietary blobs (touch, CONNSYS/WLAN, audio firmware) to the repo; test firmware is taken from the phone's own `/vendor/firmware`.
+
+---
+
+## Build and validation
 
 ```sh
-# Validasi struktur device/SoC/config
+# Validate device/SoC/config structure
 tools/hakios-device.py check rosemary
 
-# Siapkan .config dan lihat driver yang dibangun
+# Prepare .config and list built drivers
 make rosemary_defconfig
 make config
 
-# Build kernel (butuh xnu-src + toolchain; lihat docs/getting-started/building.md)
+# Build kernel (needs xnu-src + toolchain; see docs/getting-started/building.md)
 make kernel
 
-# Build loader rosemary
+# Build rosemary loader
 make loader DEVICE=rosemary
 ```
 
-Payload uji yang dipakai di HP wajib menyertakan `system`:
+The test payload used on the phone must include `system`:
 
 ```sh
 python3 xnuloader/mkpayload.py -o build-payload.bin \
@@ -81,29 +81,28 @@ python3 xnuloader/mkpayload.py -o build-payload.bin \
   ramdisk=userland/root.apfs
 ```
 
-Artefak build (`hakios-kernel`, `output/`, `logs/`, `backup/`, payload, image boot) bersifat lokal dan tidak dilacak git. Detail boot-arg dan urutan build ada di [`AGENTS.md`](AGENTS.md).
+Build artifacts (`hakios-kernel`, `output/`, `logs/`, `backup/`, payload, boot images) are local and not tracked by git. Boot-arg details and build order are in [`AGENTS.md`](AGENTS.md).
 
 ---
 
-## Struktur repo
+## Repo structure
 
 ```text
-devices/rosemary/        # layer perangkat: config, loader.h, status device
-mtk/mt6785/drivers/      # driver MT6785: input, storage, gpu, wifi, power
-mtk/mt6785/configs/      # fragment config SoC MT6785
-mtk/loader/              # mtkloader: chainloader XNU
-mtk/tools/               # chainboot, unpack/repack, tooling image
-xnu/                     # patch/header/tambahan kernel XNU (MiniIOMobileFramebuffer, dll.)
-userland/                # userland Darwin minimal, hook display/input/touch
-xnuloader/               # packer payload Mach-O XNU
-docs/                    # docs/wifi-mt6785.md, boot-args, dan dokumen teknis lain
-AGENTS.md                # sumber kebenaran status + log progres
+devices/rosemary/        # device layer: config, loader.h, device status
+mtk/mt6785/drivers/      # MT6785 drivers: input, storage, gpu, wifi, power
+mtk/mt6785/configs/      # MT6785 SoC config fragments
+mtk/loader/              # mtkloader: XNU chainloader
+mtk/tools/               # chainboot, unpack/repack, image tooling
+xnu/                     # XNU kernel patches/headers/additions (MiniIOMobileFramebuffer, etc.)
+userland/                # minimal Darwin userland, display/input/touch hooks
+xnuloader/               # Mach-O XNU payload packer
+docs/                    # docs/wifi-mt6785.md, boot-args, and other technical docs
 ```
 
-Repo ini masih memuat layer MT6768/MT6833 dari upstream sebagai referensi struktur; target aktif dan satu-satunya yang statusnya dicatat di sini adalah **rosemary (MT6785)**.
+This repo still includes the MT6768/MT6833 layers from upstream as structural reference; the active target — and the only one whose status is recorded here — is **rosemary (MT6785)**.
 
 ---
 
-## Lisensi
+## License
 
-Komponen kernel XNU tunduk pada **Apple Public Source License (APSL 2.0)**. Driver platform MediaTek, loader shim, dan layer perangkat berlisensi **MIT License**.
+XNU kernel components are subject to the **Apple Public Source License (APSL 2.0)**. MediaTek platform drivers, the loader shim, and device layers are licensed under the **MIT License**
